@@ -11,6 +11,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- Upgraded `archmage` and `magetypes` dependencies to `0.9.33` and migrated `mul_add` calls to `mul_add_relaxed`.
 - Relicensed to BSD-3-Clause to match upstream; retained the Orange notice.
 
 ### Added

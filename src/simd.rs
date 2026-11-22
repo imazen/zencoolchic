@@ -32,7 +32,7 @@ fn axpy_impl(token: Token, acc: &mut [f32], w: f32, x: &[f32]) {
     let (xc, xt) = x.as_chunks::<8>();
     for (a, xv) in ac.iter_mut().zip(xc) {
         f32x8::load_t(token, xv)
-            .mul_add(wv, f32x8::load_t(token, a))
+            .mul_add_relaxed(wv, f32x8::load_t(token, a))
             .store(a);
     }
     for (a, &xv) in at.iter_mut().zip(xt) {
@@ -74,7 +74,7 @@ fn dot_impl(token: Token, a: &[f32], b: &[f32]) -> f32 {
     let (ac, at) = a.as_chunks::<8>();
     let (bc, bt) = b.as_chunks::<8>();
     for (x, y) in ac.iter().zip(bc) {
-        acc = f32x8::load_t(token, x).mul_add(f32x8::load_t(token, y), acc);
+        acc = f32x8::load_t(token, x).mul_add_relaxed(f32x8::load_t(token, y), acc);
     }
     let mut l = [0.0f32; 8];
     acc.store(&mut l);
