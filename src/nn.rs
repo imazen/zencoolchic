@@ -107,27 +107,19 @@ pub(crate) fn conv_transpose_up2(src: &[f32], h: usize, w: usize, kernel: &[f32]
     let m0 = crop >> 1;
     let nm = ((ow - 1 + crop) >> 1) - m0 + 1;
     let mut out = vec![0.0f32; oh * ow];
-    let mut tmp = [vec![0.0f32; nm], vec![0.0f32; nm]];
-    for oy in 0..oh {
-        let f = oy + crop;
-        let (my, py) = (f >> 1, f & 1);
-        for (px, t) in tmp.iter_mut().enumerate() {
-            t.fill(0.0);
-            for a in (0..half).rev() {
-                let row = &xp[(my - a) * pw..(my - a + 1) * pw];
-                let ky = py + 2 * a;
-                for b in (0..half).rev() {
-                    let kx = px + 2 * b;
-                    crate::simd::axpy(t, k2[ky * k + kx], &row[m0 - b..m0 - b + nm]);
-                }
-            }
-        }
-        let orow = &mut out[oy * ow..(oy + 1) * ow];
-        for (ox, o) in orow.iter_mut().enumerate() {
-            let f = ox + crop;
-            *o = tmp[f & 1][(f >> 1) - m0];
-        }
-    }
+    let params = crate::simd::Up2Params {
+        xp: &xp,
+        pw,
+        oh,
+        ow,
+        crop,
+        k2: &k2,
+        k,
+        half,
+        m0,
+        nm,
+    };
+    crate::simd::conv_transpose_up2_rows(&params, &mut out);
     out
 }
 
@@ -140,17 +132,9 @@ pub(crate) fn sym_conv_residual(src: &[f32], h: usize, w: usize, kernel: &[f32])
     let pw = w + 2 * p;
     let xp = pad_plane(src, h, w, p, false);
     let mut out = vec![0.0f32; h * w];
-    for y in 0..h {
-        let orow = &mut out[y * w..(y + 1) * w];
-        for ky in 0..k {
-            let row = &xp[(y + ky) * pw..(y + ky + 1) * pw];
-            for kx in 0..k {
-                crate::simd::axpy(orow, k2[ky * k + kx], &row[kx..kx + w]);
-            }
-        }
-        for (o, s) in orow.iter_mut().zip(&src[y * w..(y + 1) * w]) {
-            *o += *s;
-        }
+    crate::simd::conv2d_accum(&mut out, (w, h), &xp, pw, &k2, k);
+    for (o, &s) in out.iter_mut().zip(&src[..h * w]) {
+        *o += s;
     }
     out
 }
@@ -241,15 +225,7 @@ impl Conv {
                     continue;
                 }
                 let src = &padded[i];
-                for y in 0..oh {
-                    let drow = &mut dst[y * ow..(y + 1) * ow];
-                    for ky in 0..k {
-                        let row = &src[(y + ky) * pw..(y + ky + 1) * pw];
-                        for kx in 0..k {
-                            crate::simd::axpy(drow, wk[ky * k + kx], &row[kx..kx + ow]);
-                        }
-                    }
-                }
+                crate::simd::conv2d_accum(dst, (ow, oh), src, pw, wk, k);
             }
             if self.residual {
                 debug_assert_eq!((oh, ow), (h, w));
@@ -274,23 +250,29 @@ impl Synthesis {
         x: &Planes,
         check: &mut dyn FnMut() -> crate::Result<()>,
     ) -> crate::Result<Planes> {
-        let mut cur = x.clone();
+        let mut cur: Option<Planes> = None;
         for (conv, relu) in &self.layers {
-            cur = conv.forward(&cur, check)?;
+            let mut next = conv.forward(cur.as_ref().unwrap_or(x), check)?;
             if *relu {
-                for v in &mut cur.data {
+                for v in &mut next.data {
                     *v = v.max(0.0);
                 }
             }
+            cur = Some(next);
         }
+        let mut cur = cur.unwrap_or_else(|| x.clone());
         if let Some((st, n_in)) = &self.stabiliser {
-            let sub = Planes {
-                c: *n_in,
-                h: x.h,
-                w: x.w,
-                data: x.data[..n_in * x.h * x.w].to_vec(),
+            let s = if *n_in == x.c {
+                st.forward(x, check)?
+            } else {
+                let sub = Planes {
+                    c: *n_in,
+                    h: x.h,
+                    w: x.w,
+                    data: x.data[..n_in * x.h * x.w].to_vec(),
+                };
+                st.forward(&sub, check)?
             };
-            let s = st.forward(&sub, check)?;
             // The 1×1 stabiliser keeps input size: it can only be added when no
             // layer shrank the stack (even kernels are refused with a stabiliser).
             debug_assert_eq!(s.data.len(), cur.data.len());
