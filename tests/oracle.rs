@@ -34,61 +34,44 @@ fn read_u16(data: &[u8]) -> Vec<u16> {
         .collect()
 }
 
-fn native_codes(pic: &zencoolchic::Picture) -> Vec<u16> {
-    let view = pic.as_planar_view().unwrap();
+fn native_codes(image: &zencoolchic::DecodedImage) -> Vec<u16> {
+    use zenpixels::{BitPacking, PlaneRole, SampleType};
+    let roles = match image.data_type() {
+        zencoolchic::FrameDataType::Rgb => [PlaneRole::R, PlaneRole::G, PlaneRole::B],
+        _ => [PlaneRole::Y, PlaneRole::Cb, PlaneRole::Cr],
+    };
     let mut codes = Vec::new();
-    for (plane, &(w, h)) in view.planes().iter().zip(&pic.plane_dims) {
-        assert_eq!((plane.width(), plane.height()), (w, h));
-        for y in 0..h {
-            codes.extend_from_slice(plane.row_as::<u16>(y).unwrap());
-        }
-    }
-    assert_eq!(
-        codes,
-        pic.planes.iter().flatten().copied().collect::<Vec<_>>()
-    );
-    codes
-}
-
-fn check_owned(owned: &zenpixels::PlanarBuf, pic: &zencoolchic::Picture) {
-    use zenpixels::{BitPacking, SampleType};
-
-    assert_eq!((owned.width(), owned.height()), (pic.width, pic.height));
-    assert_eq!(owned.planes().len(), pic.planes.len());
-    assert!(owned.color().is_none());
-    for (index, plane) in owned.planes().iter().enumerate() {
-        let legacy = pic.plane(index).unwrap();
-        assert_eq!(
-            (plane.width(), plane.height()),
-            (legacy.width(), legacy.height())
-        );
-        assert_eq!(plane.format().role(), legacy.format().role());
-        assert_eq!(
-            plane.format().subsampling_divisors(),
-            legacy.format().subsampling_divisors()
-        );
-        if pic.bitdepth == 8 {
+    let native = image.as_planar().unwrap().as_view();
+    assert!(native.color().is_none());
+    for (i, plane) in image.planes().iter().enumerate() {
+        assert_eq!(plane.format().role(), roles[i]);
+        let expected_grid = if image.data_type() == zencoolchic::FrameDataType::Yuv420 && i > 0 {
+            (2, 2)
+        } else {
+            (1, 1)
+        };
+        assert_eq!(plane.format().subsampling_divisors(), expected_grid);
+        assert_eq!(plane.row(0).as_ptr(), native.planes()[i].row(0).as_ptr());
+        if image.bitdepth() == 8 {
             assert_eq!(plane.format().sample(), SampleType::U8);
             assert_eq!(plane.format().packing(), BitPacking::Full);
             for y in 0..plane.height() {
-                assert!(
-                    plane.row(y).iter().copied().map(u16::from).eq(legacy
-                        .row_as::<u16>(y)
-                        .unwrap()
-                        .iter()
-                        .copied())
-                );
+                codes.extend(plane.row(y).iter().copied().map(u16::from));
             }
         } else {
-            assert_eq!(plane.format(), legacy.format());
+            assert_eq!(plane.format().sample(), SampleType::U16);
+            let packing = if image.bitdepth() == 16 {
+                BitPacking::Full
+            } else {
+                BitPacking::lsb(image.bitdepth() as u8).unwrap()
+            };
+            assert_eq!(plane.format().packing(), packing);
             for y in 0..plane.height() {
-                assert_eq!(
-                    plane.row_as::<u16>(y).unwrap(),
-                    legacy.row_as::<u16>(y).unwrap()
-                );
+                codes.extend_from_slice(plane.row_as::<u16>(y).unwrap());
             }
         }
     }
+    codes
 }
 
 #[test]
@@ -98,10 +81,10 @@ fn matches_upstream_decoder() {
         let data = with("cool");
         let meta: serde_json::Value = serde_json::from_slice(&with("json")).unwrap();
         let (pic, det) =
-            zencoolchic::decode_with_details(&data, &zencoolchic::Limits::default()).unwrap();
+            zencoolchic::decode_with_details(&data, &zencoolchic::Limits::default(), None).unwrap();
 
-        let owned = zencoolchic::decode_planar(&data, &Default::default(), None).unwrap();
-        check_owned(&owned, &pic);
+        let ordinary = zencoolchic::decode(&data, &Default::default(), None).unwrap();
+        assert_eq!(native_codes(&ordinary), native_codes(&pic));
         let want_lat = read_i64(&with("latents.i64"));
         let got_lat: Vec<i64> = det.grids.iter().flat_map(|g| g.2.iter().copied()).collect();
         assert_eq!(got_lat.len(), want_lat.len(), "{name}: latent count");
@@ -122,8 +105,8 @@ fn matches_upstream_decoder() {
         assert_eq!(det.raw.len(), want_raw.len(), "{name}: raw sample count");
         let raw_shape = meta["raw_shape"].as_array().unwrap();
         assert_eq!(det.raw_channels as u64, raw_shape[0].as_u64().unwrap());
-        assert_eq!(pic.height as u64, raw_shape[1].as_u64().unwrap());
-        assert_eq!(pic.width as u64, raw_shape[2].as_u64().unwrap());
+        assert_eq!(pic.height() as u64, raw_shape[1].as_u64().unwrap());
+        assert_eq!(pic.width() as u64, raw_shape[2].as_u64().unwrap());
         let max_raw = det
             .raw
             .iter()
@@ -140,8 +123,8 @@ fn matches_upstream_decoder() {
         let want_px = read_u16(&with("planes.u16"));
         let got_px = native_codes(&pic);
         assert_eq!(got_px.len(), want_px.len(), "{name}: pixel count");
-        assert_eq!(pic.bitdepth as u64, meta["bitdepth"].as_u64().unwrap());
-        let data_type = match pic.data_type {
+        assert_eq!(pic.bitdepth() as u64, meta["bitdepth"].as_u64().unwrap());
+        let data_type = match pic.data_type() {
             zencoolchic::FrameDataType::Rgb => "rgb",
             zencoolchic::FrameDataType::Yuv420 => "yuv420",
             zencoolchic::FrameDataType::Yuv444 => "yuv444",
@@ -153,11 +136,15 @@ fn matches_upstream_decoder() {
             "{name}: color model"
         );
         let shapes = meta["plane_shapes"].as_array().unwrap();
-        assert_eq!(pic.planes.len(), shapes.len(), "{name}: plane count");
-        for ((plane, &(w, h)), shape) in pic.planes.iter().zip(&pic.plane_dims).zip(shapes) {
+        assert_eq!(pic.planes().len(), shapes.len(), "{name}: plane count");
+        for (plane, shape) in pic.planes().iter().zip(shapes) {
+            let (w, h) = (plane.width(), plane.height());
             assert_eq!(h as u64, shape[0].as_u64().unwrap(), "{name}: plane height");
             assert_eq!(w as u64, shape[1].as_u64().unwrap(), "{name}: plane width");
-            assert_eq!(plane.len(), h as usize * w as usize);
+            assert_eq!(
+                plane.as_view().rows().map(|r| r.len()).sum::<usize>(),
+                h as usize * w as usize * plane.format().sample().byte_size()
+            );
         }
         let mut hist = [0usize; 4];
         for (a, b) in got_px.iter().zip(&want_px) {
@@ -201,13 +188,8 @@ fn matches_upstream_video_decoder() {
             max_frames: n_frames as u32,
             ..Default::default()
         };
-        let pics = zencoolchic::decode_video(&data, &limits).unwrap();
+        let pics = zencoolchic::decode_video(&data, &limits, None).unwrap();
         assert_eq!(pics.len(), n_frames, "{name}: frame count");
-        let owned = zencoolchic::decode_video_planar(&data, &limits, None).unwrap();
-        assert_eq!(owned.len(), n_frames);
-        for (frame, pic) in owned.iter().zip(&pics) {
-            check_owned(frame, pic);
-        }
         for (i, pic) in pics.iter().enumerate() {
             let want_px = read_u16(&oracle_fixtures::read(
                 "video",
@@ -216,8 +198,8 @@ fn matches_upstream_video_decoder() {
             let got_px = native_codes(pic);
             assert_eq!(got_px.len(), want_px.len(), "{name} frame {i}: pixel count");
             let fmeta = &meta["frames"][i];
-            assert_eq!(pic.bitdepth as u64, fmeta["bitdepth"].as_u64().unwrap());
-            let data_type = match pic.data_type {
+            assert_eq!(pic.bitdepth() as u64, fmeta["bitdepth"].as_u64().unwrap());
+            let data_type = match pic.data_type() {
                 zencoolchic::FrameDataType::Rgb => "rgb",
                 zencoolchic::FrameDataType::Yuv420 => "yuv420",
                 zencoolchic::FrameDataType::Yuv444 => "yuv444",
@@ -229,11 +211,15 @@ fn matches_upstream_video_decoder() {
                 "{name} frame {i}: color model"
             );
             let shapes = fmeta["plane_shapes"].as_array().unwrap();
-            assert_eq!(pic.planes.len(), shapes.len(), "{name} frame {i}: planes");
-            for ((plane, &(w, h)), shape) in pic.planes.iter().zip(&pic.plane_dims).zip(shapes) {
+            assert_eq!(pic.planes().len(), shapes.len(), "{name} frame {i}: planes");
+            for (plane, shape) in pic.planes().iter().zip(shapes) {
+                let (w, h) = (plane.width(), plane.height());
                 assert_eq!(h as u64, shape[0].as_u64().unwrap());
                 assert_eq!(w as u64, shape[1].as_u64().unwrap());
-                assert_eq!(plane.len(), h as usize * w as usize);
+                assert_eq!(
+                    plane.as_view().rows().map(|r| r.len()).sum::<usize>(),
+                    h as usize * w as usize * plane.format().sample().byte_size()
+                );
             }
             let frame_type = fmeta["frame_type"].as_str().unwrap_or("I");
             let mut hist = [0usize; 4];

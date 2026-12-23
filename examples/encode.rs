@@ -47,7 +47,7 @@ fn main() {
     let r = zencoolchic::unstable::encode_pixels(pixels, &opt, &mut |s| eprintln!("{s}")).unwrap();
     let secs = t.elapsed().as_secs_f64();
     std::fs::write(&args[1], &r.bitstream).unwrap();
-    let decoded = zencoolchic::decode_planar(&r.bitstream, &zencoolchic::Limits::default(), None)
+    let decoded = zencoolchic::decode(&r.bitstream, &zencoolchic::Limits::default(), None)
         .expect("8-bit planar RGB output");
     let [red, green, blue] = decoded.planes() else {
         panic!("three decoded RGB channels expected");

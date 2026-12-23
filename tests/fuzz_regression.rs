@@ -11,34 +11,38 @@
 
 use std::fs;
 use std::path::PathBuf;
-use zencoolchic::{FrameDataType, Limits, Picture, decode, decode_video};
+use zencoolchic::{DecodedImage, Limits, decode, decode_video};
 
 const LIMITS: Limits = Limits {
     max_pixels: 1 << 20,
     max_frames: 8,
 };
 
-fn check_picture(pic: &Picture) {
-    assert_eq!(pic.planes.len(), pic.plane_dims.len());
-    for (plane, &(w, h)) in pic.planes.iter().zip(&pic.plane_dims) {
-        assert_eq!(plane.len(), w as usize * h as usize);
-    }
-    if pic.data_type == FrameDataType::Rgb && pic.bitdepth == 8 {
-        assert_eq!(
-            pic.to_rgb8().unwrap().len(),
-            3 * pic.width as usize * pic.height as usize
+fn check_picture(pic: &DecodedImage) {
+    for i in 0..3 {
+        let (w, h) = pic.plane_dimensions(i).unwrap();
+        let Some(plane) = pic.plane(i) else {
+            assert!(w == 0 || h == 0);
+            continue;
+        };
+        assert_eq!((plane.width(), plane.height()), (w, h));
+        let bytes = usize::from(plane.format().sample().bits() / 8);
+        assert_eq!(bytes, if pic.bitdepth() <= 8 { 1 } else { 2 });
+        assert!(
+            plane
+                .as_view()
+                .rows()
+                .all(|row| row.len() == w as usize * bytes)
         );
-    } else {
-        assert!(pic.to_rgb8().is_none());
     }
 }
 
 /// What each fuzz target does with the input, minus libFuzzer.
 fn exercise(input: &[u8]) {
-    if let Ok(pic) = decode(input, &LIMITS) {
+    if let Ok(pic) = decode(input, &LIMITS, None) {
         check_picture(&pic);
     }
-    if let Ok(frames) = decode_video(input, &LIMITS) {
+    if let Ok(frames) = decode_video(input, &LIMITS, None) {
         assert!(frames.len() <= LIMITS.max_frames as usize);
         for pic in &frames {
             check_picture(pic);
@@ -59,7 +63,7 @@ fn replay_dir(dir: &str, must_decode: bool) -> usize {
         exercise(&data);
         if must_decode {
             assert!(
-                decode_video(&data, &LIMITS).is_ok(),
+                decode_video(&data, &LIMITS, None).is_ok(),
                 "seed {} no longer decodes",
                 entry.path().display()
             );

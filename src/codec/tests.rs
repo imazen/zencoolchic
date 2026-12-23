@@ -36,40 +36,34 @@ fn fixture_with_bias(kind: FrameDataType, depth: u32, h: u32, w: u32, bias: [f32
     crate::write::write_image(&h, kind, depth, &values, &grids).unwrap()
 }
 
-/// A three-frame RGB video (I0, B1, P2 — coding order I,P,B) through
-/// `encode_video`, so the animation path exercises coding ≠ display order.
+/// A three-frame RGB video (I0, B1, P2) with different coding and display order.
 fn video_fixture() -> Vec<u8> {
-    use crate::unstable::{Plane, TrainOptions, VideoOptions, encode_video};
-    let (w, h) = (16usize, 16usize);
-    let data: Vec<Vec<u16>> = (0..3)
+    use crate::unstable::{TrainOptions, VideoOptions, encode_planar_video};
+    use zenpixels::{PlanarBuf, PlaneFormat, PlaneRole, RowAlign};
+    let formats = [PlaneRole::R, PlaneRole::G, PlaneRole::B]
+        .map(|role| PlaneFormat::new(role, SampleType::U8));
+    let frames: Vec<_> = (0..3)
         .map(|shift| {
-            (0..3 * w * h)
-                .map(|i| ((i * 5 + shift * 41) % 256) as u16)
-                .collect()
+            let mut frame = PlanarBuf::new_zeroed(16, 16, &formats, RowAlign::Tight).unwrap();
+            for (c, plane) in frame.planes_mut().iter_mut().enumerate() {
+                for y in 0..16 {
+                    for (x, code) in plane.row_mut(y).iter_mut().enumerate() {
+                        let i = c * 256 + y as usize * 16 + x;
+                        *code = ((i * 5 + shift * 41) % 256) as u8;
+                    }
+                }
+            }
+            frame
         })
         .collect();
-    let frames: Vec<Vec<Plane>> = data
-        .iter()
-        .map(|d| {
-            (0..3)
-                .map(|c| Plane {
-                    width: w as u32,
-                    height: h as u32,
-                    samples: &d[c * w * h..(c + 1) * w * h],
-                })
-                .collect()
-        })
-        .collect();
-    let views: Vec<&[Plane]> = frames.iter().map(|f| f.as_slice()).collect();
+    let views: Vec<_> = frames.iter().map(PlanarBuf::as_view).collect();
     let opt = TrainOptions {
         arch: 3,
         n_itr: 2000,
         rdoq: false,
         ..Default::default()
     };
-    encode_video(
-        FrameDataType::Rgb,
-        8,
+    encode_planar_video(
         &views,
         &[0],
         &[2],
@@ -79,6 +73,19 @@ fn video_fixture() -> Vec<u8> {
     )
     .unwrap()
     .bitstream
+}
+
+fn packed_rgb_codes(image: &crate::DecodedImage) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let sample_bytes = if image.bitdepth() == 8 { 1 } else { 2 };
+    for y in 0..image.height() {
+        for x in 0..image.width() as usize {
+            for plane in image.planes() {
+                bytes.extend_from_slice(&plane.row(y)[x * sample_bytes..(x + 1) * sample_bytes]);
+            }
+        }
+    }
+    bytes
 }
 
 fn fast_config() -> CoolChicEncoderConfig {
@@ -164,7 +171,7 @@ fn probe_needs_headers_only_and_refuses_yuv() {
 fn trait_decode_matches_native_and_u16_negotiation() {
     for depth in [8, 10, 16] {
         let bytes = fixture(FrameDataType::Rgb, depth);
-        let native = crate::decode(&bytes, &crate::Limits::default()).unwrap();
+        let native = crate::decode(&bytes, &crate::Limits::default(), None).unwrap();
         let out = CoolChicDecoderConfig
             .job()
             .decoder(Cow::Borrowed(&bytes), &[])
@@ -175,7 +182,7 @@ fn trait_decode_matches_native_and_u16_negotiation() {
         if depth == 8 {
             assert_eq!(
                 out.pixels().as_contiguous_bytes().unwrap(),
-                native.to_rgb8().unwrap()
+                packed_rgb_codes(&native)
             );
             let wide = CoolChicDecoderConfig
                 .job()
@@ -183,9 +190,7 @@ fn trait_decode_matches_native_and_u16_negotiation() {
                 .unwrap()
                 .decode()
                 .unwrap();
-            let want: Vec<u8> = native
-                .to_rgb8()
-                .unwrap()
+            let want: Vec<u8> = packed_rgb_codes(&native)
                 .iter()
                 .flat_map(|&v| (u16::from(v) * 257).to_ne_bytes())
                 .collect();
@@ -202,9 +207,7 @@ fn trait_decode_matches_native_and_u16_negotiation() {
                 BitPacking::U10_LSB
             };
             assert_eq!(pixels.format().layout().packing(), packing);
-            let expected: Vec<u8> = (0..12)
-                .flat_map(|i| native.planes.iter().flat_map(move |p| p[i].to_ne_bytes()))
-                .collect();
+            let expected = packed_rgb_codes(&native);
             assert_eq!(out.pixels().as_contiguous_bytes().unwrap(), expected);
             assert!(expected.iter().any(|&b| b != 0));
         }
@@ -584,7 +587,7 @@ fn tiny_encode_round_trip_and_stride_determinism() {
     let four = parallel
         .install(|| run(PixelView::new(&packed, 4, 3, 12, PixelFormat::RGB8_SRGB).unwrap()));
     assert_eq!(one.data(), four.data());
-    let native = crate::decode(a.data(), &crate::Limits::default()).unwrap();
+    let native = crate::decode(a.data(), &crate::Limits::default(), None).unwrap();
     let out = CoolChicDecoderConfig
         .job()
         .decoder(Cow::Borrowed(a.data()), &[])
@@ -593,7 +596,7 @@ fn tiny_encode_round_trip_and_stride_determinism() {
         .unwrap();
     assert_eq!(
         out.pixels().as_contiguous_bytes().unwrap(),
-        native.to_rgb8().unwrap()
+        packed_rgb_codes(&native)
     );
     assert_eq!((out.width(), out.height()), (4, 3));
     // A finite nonzero output cap must still be checked after writing.
@@ -683,6 +686,7 @@ fn animation_decoder_yields_display_order_frames() {
             max_frames: 8,
             ..Default::default()
         },
+        None,
     )
     .unwrap();
     assert_eq!(native.len(), 3);
@@ -702,7 +706,7 @@ fn animation_decoder_yields_display_order_frames() {
         assert_eq!(got.format(), &PixelFormat::RGB8_SRGB);
         assert_eq!(
             got.as_contiguous_bytes().unwrap(),
-            want.to_rgb8().unwrap().as_slice()
+            packed_rgb_codes(want).as_slice()
         );
     }
     assert!(dec.render_next_frame(None).unwrap().is_none());
@@ -817,9 +821,9 @@ fn orientation_is_baked_before_training_without_a_second_transform() {
                 .encode(pixels.clone())
                 .unwrap();
             assert_eq!(actual.data(), expected.data(), "{ori:?}");
-            let picture = crate::decode(actual.data(), &crate::Limits::default()).unwrap();
+            let picture = crate::decode(actual.data(), &crate::Limits::default(), None).unwrap();
             assert_eq!(
-                (picture.width, picture.height),
+                (picture.width(), picture.height()),
                 (oriented.width(), oriented.height())
             );
         }
@@ -1018,21 +1022,50 @@ fn hdr_rgb_bridge_keeps_codes_and_external_color_separate_from_probe() {
 }
 
 #[test]
-fn owned_planar_decode_keeps_real_odd_chroma_geometry() {
+fn native_decode_keeps_real_odd_chroma_geometry() {
+    use alloc::borrow::Cow;
+    use zenpixels::{FrameInfo, PlanarInfo, SignalInfo};
     let bytes = fixture_at(FrameDataType::Yuv420, 8, 3, 5);
     let limits = crate::Limits::default();
-    let pic = crate::decode(&bytes, &limits).unwrap();
-    assert_eq!(pic.plane_dims, [(5, 3), (2, 1), (2, 1)]);
-    assert_eq!(pic.plane(1).unwrap().row_as::<u16>(0).unwrap(), [85, 85]);
-    assert_eq!(pic.plane(2).unwrap().row_as::<u16>(0).unwrap(), [184, 184]);
-    assert!(matches!(
-        crate::decode_planar(&bytes, &limits, None),
-        Err(Error::Unsupported("odd-sized 4:2:0 planar output"))
-    ));
-    assert!(matches!(
-        crate::decode_video_planar(&bytes, &limits, None),
-        Err(Error::Unsupported("odd-sized 4:2:0 planar output"))
-    ));
+    let formats = crate::decode::plane_formats(FrameDataType::Yuv420, 8, SampleType::U8).unwrap();
+    let signal = PlanarInfo::new(Cow::Borrowed(&formats))
+        .with_matrix_coefficients(Some(zenpixels::MatrixCoefficients::BT2020_NCL))
+        .with_range_override(Some(zenpixels::SignalRange::Narrow));
+    let info = FrameInfo::new(5, 3, SignalInfo::Planar(signal));
+    let pics = [
+        crate::decode(&bytes, &limits, Some(&info)).unwrap(),
+        crate::decode_with_details(&bytes, &limits, Some(&info))
+            .unwrap()
+            .0,
+        crate::decode_video(&bytes, &limits, Some(&[info]))
+            .unwrap()
+            .pop()
+            .unwrap(),
+    ];
+    for pic in pics {
+        assert_eq!((pic.width(), pic.height()), (5, 3));
+        assert_eq!(pic.plane_dimensions(1), Some((2, 1)));
+        assert_eq!(pic.plane_dimensions(2), Some((2, 1)));
+        assert_eq!(pic.plane(1).unwrap().row(0), [85, 85]);
+        assert_eq!(pic.plane(2).unwrap().row(0), [184, 184]);
+        let context = pic.frame_info();
+        let signal = context.planar_info().unwrap();
+        assert_eq!(
+            signal.matrix_coefficients,
+            Some(zenpixels::MatrixCoefficients::BT2020_NCL)
+        );
+        assert_eq!(signal.range_override, Some(zenpixels::SignalRange::Narrow));
+        assert!(pic.as_planar().is_none());
+        assert!(pic.into_planar().is_err());
+    }
+
+    let empty_chroma = fixture_at(FrameDataType::Yuv420, 8, 3, 1);
+    let pic = crate::decode(&empty_chroma, &limits, None).unwrap();
+    assert_eq!(pic.plane_dimensions(1), Some((0, 1)));
+    assert_eq!(pic.plane_dimensions(2), Some((0, 1)));
+    assert!(pic.plane(1).is_none());
+    assert!(pic.plane(2).is_none());
+    assert_eq!(pic.frame_info().planar_info().unwrap().planes.len(), 3);
 }
 
 #[test]

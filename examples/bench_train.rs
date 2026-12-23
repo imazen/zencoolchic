@@ -8,6 +8,13 @@ fn main() {
     let (w, h): (u32, u32) = (f[1].parse().unwrap(), f[2].parse().unwrap());
     let n: usize = args.get(1).map_or(20, |s| s.parse().unwrap());
     let arch: u8 = args.get(2).map_or(1, |s| s.parse().unwrap());
-    let ms = zencoolchic::unstable::bench_train_steps(&data[text_end..], w, h, arch, n).unwrap();
+    let pixels = zenpixels::PixelView::from_bytes(
+        &data[text_end..],
+        w,
+        h,
+        zenpixels::PixelFormat::RGB8_SRGB,
+    )
+    .unwrap();
+    let ms = zencoolchic::unstable::bench_train_steps(pixels, arch, n).unwrap();
     println!("{w}x{h} arch {arch}: {ms:.1} ms per training step ({n} steps)");
 }

@@ -4,7 +4,9 @@ use zencoolchic::unstable::{
     TrainOptions, VideoOptions, encode_planar, encode_planar_video, encode_planar_video_with_info,
     encode_planar_with_info,
 };
-use zencoolchic::{Error, FrameDataType, Limits, decode, decode_video};
+use zencoolchic::{
+    DecodedImage, Error, FrameDataType, Limits, decode, decode_video, decode_with_details,
+};
 use zenpixels::{
     AlphaMode, BitPacking, ChromaSiting, Cicp, ColorOrigin, ColorSpace, ContentLightLevel,
     DiffuseWhite, HdrMetadata, HlgMode, MasteringDisplay, MatrixCoefficients, PlanarView,
@@ -97,15 +99,17 @@ fn hdr_planar_still_and_inter_video_keep_an_external_declaration() {
         assert_eq!(still.bitstream[9] & 0b11, 1);
         assert_eq!(still.bitstream[10] >> 4, depth - 8);
 
-        let compare = |picture: &zencoolchic::Picture, info: &zenpixels::FrameInfo<'_>| {
-            assert_eq!(picture.data_type, FrameDataType::Yuv420);
-            assert_eq!(picture.bitdepth, u32::from(depth));
-            let plain = picture.as_planar_view().unwrap();
+        let compare = |plain: &DecodedImage, tagged: &DecodedImage| {
+            assert_eq!(plain.data_type(), FrameDataType::Yuv420);
+            assert_eq!(plain.bitdepth(), u32::from(depth));
+            assert_eq!(tagged.data_type(), plain.data_type());
+            assert_eq!(tagged.bitdepth(), plain.bitdepth());
+            let plain = plain.as_planar().unwrap().as_view();
             assert!(plain.color().is_none());
             assert!(plain.matrix_coefficients().is_none());
             assert!(plain.effective_range().is_none());
             assert!(plain.hdr().is_empty());
-            let restored = picture.as_planar_view_with_info(info).unwrap();
+            let restored = tagged.as_planar().unwrap().as_view();
             let color = restored.color().unwrap();
             assert_eq!(color.primaries(), Some(Primaries::Bt2020));
             assert_eq!(color.transfer().and_then(Transfer::to_cicp), Some(tc));
@@ -142,14 +146,14 @@ fn hdr_planar_still_and_inter_video_keep_an_external_declaration() {
             }
         };
         let limits = Limits::default();
-        let pic = decode(&still.bitstream, &limits).unwrap();
-        compare(&pic, &info);
-        let untagged = zencoolchic::decode_planar(&still.bitstream, &limits, None).unwrap();
-        assert!(untagged.color().is_none());
-        assert!(untagged.matrix_coefficients().is_none());
-        assert!(untagged.effective_range().is_none());
-        assert!(untagged.hdr().is_empty());
-        let owned = zencoolchic::decode_planar(&still.bitstream, &limits, Some(&info)).unwrap();
+        let untagged = decode(&still.bitstream, &limits, None).unwrap();
+        let (tagged_still, details) =
+            decode_with_details(&still.bitstream, &limits, Some(&info)).unwrap();
+        assert!(!details.grids.is_empty());
+        let owned = decode(&still.bitstream, &limits, Some(&info)).unwrap();
+        compare(&untagged, &tagged_still);
+        compare(&untagged, &owned);
+        let owned = owned.as_planar().unwrap();
         assert_eq!(owned.hdr(), hdr);
         assert_eq!(owned.color(), Some(&expected_color));
         assert_eq!(owned.effective_range(), Some(range));
@@ -158,28 +162,26 @@ fn hdr_planar_still_and_inter_video_keep_an_external_declaration() {
             Some(MatrixCoefficients::BT2020_NCL)
         );
         assert_eq!(owned.origin().unwrap().cicp(), Some(Cicp::SRGB));
-        let borrowed = pic.as_planar_view_with_info(&info).unwrap();
-        for (owned, reference) in owned.as_view().planes().iter().zip(borrowed.planes()) {
-            assert!(owned.rows().eq(reference.rows()));
-        }
-        let reencode = |frame| {
-            encode_planar_with_info(frame, &settings, &mut |_| {})
+        let plain_view = untagged.as_planar().unwrap().as_view();
+        let (again, _) = encode_planar_with_info(owned.as_view(), &settings, &mut |_| {}).unwrap();
+        assert_eq!(
+            again.bitstream,
+            encode_planar(plain_view, &settings, &mut |_| {})
                 .unwrap()
-                .0
                 .bitstream
-        };
-        assert_eq!(reencode(owned.as_view()), reencode(borrowed));
+        );
+
         let mut conflicting = info.clone();
         let zenpixels::SignalInfo::Planar(planar) = &mut conflicting.signal else {
             unreachable!()
         };
         planar.matrix_coefficients = Some(MatrixCoefficients::IDENTITY);
         assert!(matches!(
-            pic.as_planar_view_with_info(&conflicting),
+            decode(&still.bitstream, &limits, Some(&conflicting)),
             Err(Error::InvalidArgument(_))
         ));
         assert!(matches!(
-            zencoolchic::decode_planar(&still.bitstream, &limits, Some(&conflicting)),
+            decode_with_details(&still.bitstream, &limits, Some(&conflicting)),
             Err(Error::InvalidArgument(_))
         ));
         let opposite = if range == SignalRange::Full {
@@ -219,55 +221,47 @@ fn hdr_planar_still_and_inter_video_keep_an_external_declaration() {
         )
         .unwrap();
         assert_eq!(video.bitstream, legacy_video.bitstream);
-        let frames = decode_video(
-            &video.bitstream,
-            &Limits {
-                max_frames: 2,
-                ..Limits::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(frames.len(), 2);
-        assert_eq!(infos.len(), 2);
-        for (picture, info) in frames.iter().zip(&infos) {
-            compare(picture, info);
-        }
         let limits = Limits {
             max_frames: 2,
             ..limits
         };
+        let frames = decode_video(&video.bitstream, &limits, None).unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(infos.len(), 2);
         assert!(matches!(
-            zencoolchic::decode_video_planar(&video.bitstream, &limits, Some(&infos[..1])),
+            decode_video(&video.bitstream, &limits, Some(&infos[..1])),
             Err(Error::InvalidArgument("external frame declaration count"))
         ));
-        let owned =
-            zencoolchic::decode_video_planar(&video.bitstream, &limits, Some(&infos)).unwrap();
-        let views: Vec<_> = owned.iter().map(zenpixels::PlanarBuf::as_view).collect();
-        let borrowed: Vec<_> = frames
-            .iter()
-            .zip(&infos)
-            .map(|(pic, info)| pic.as_planar_view_with_info(info).unwrap())
-            .collect();
-        for (view, reference) in views.iter().zip(&borrowed) {
-            assert_eq!(view.color(), Some(&expected_color));
-            assert_eq!(view.hdr(), hdr);
-            for (owned, reference) in view.planes().iter().zip(reference.planes()) {
-                assert!(owned.rows().eq(reference.rows()));
-            }
+        let owned = decode_video(&video.bitstream, &limits, Some(&infos)).unwrap();
+        for (plain, tagged) in frames.iter().zip(&owned) {
+            compare(plain, tagged);
         }
-        let typed_encode = |input: &[PlanarView<'_>]| {
-            encode_planar_video_with_info(
-                input,
-                &[0],
-                &[1],
-                &settings,
-                &mut VideoOptions::default(),
-                &mut |_| {},
-            )
-            .unwrap()
-            .0
-            .bitstream
-        };
-        assert_eq!(typed_encode(&views), typed_encode(&borrowed));
+        let views: Vec<_> = owned
+            .iter()
+            .map(|frame| frame.as_planar().unwrap().as_view())
+            .collect();
+        let plain: Vec<_> = frames
+            .iter()
+            .map(|frame| frame.as_planar().unwrap().as_view())
+            .collect();
+        let (tagged_again, _) = encode_planar_video_with_info(
+            &views,
+            &[0],
+            &[1],
+            &settings,
+            &mut VideoOptions::default(),
+            &mut |_| {},
+        )
+        .unwrap();
+        let plain_again = encode_planar_video(
+            &plain,
+            &[0],
+            &[1],
+            &settings,
+            &mut VideoOptions::default(),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(tagged_again.bitstream, plain_again.bitstream);
     }
 }
