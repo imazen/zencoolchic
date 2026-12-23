@@ -186,7 +186,9 @@ Encode-side `max_memory_bytes` is likewise honored via `decode::estimate_encode_
 transients, f32 latents and backward activations, retained references), checked
 once frame dimensions are known — at `encode()` for stills and `finish()` for
 animations. Use the native planar API for YUV samples. RGB streams have no
-color metadata carrier, so the bridge assumes sRGB. Fallible allocation coverage
+color metadata carrier. The bridge keeps the RGB8 sRGB convention and returns
+untagged native codes at higher depth. An external zenpixels `FrameInfo` can
+supply HDR interpretation and metadata. Fallible allocation coverage
 remains engineering work. Decode cancellation is checked per ARM raster diagonal,
 per upsampling step and per synthesis output channel; encode checks each training
 iteration, quantization candidate and RDOQ candidate — a single candidate
