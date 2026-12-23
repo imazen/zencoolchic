@@ -5,8 +5,9 @@ use alloc::borrow::Cow;
 use alloc::vec;
 use alloc::vec::Vec;
 use zenpixels::{
-    BitPacking, BufferError, FrameInfo, PlanarBuf, PlanarInfo, PlaneBuf, PlaneRole, RowAlign,
-    SampleType, SignalInfo,
+    BitPacking, BufferError, ChromaSiting, ColorOrigin, ColorSpace, FrameInfo, HdrMetadata,
+    MatrixCoefficients, PlanarBuf, PlanarInfo, PlaneBuf, PlaneFormat, PlaneRole, RowAlign,
+    SampleType, SignalInfo, SignalRange,
 };
 
 use crate::arm::{self, FixedArm, FixedPointOptions, QuantArm};
@@ -100,6 +101,19 @@ impl DecodedImage {
         self.planes().get(index)
     }
 
+    /// Stored component format, including components with no samples.
+    pub fn plane_format(&self, index: usize) -> Option<PlaneFormat> {
+        if let Some(plane) = self.plane(index) {
+            Some(plane.format())
+        } else if index < 3 {
+            let sample = self.planes()[0].format().sample();
+            plane_formats(FrameDataType::Yuv420, self.bitdepth(), sample)
+                .map(|formats| formats[index])
+        } else {
+            None
+        }
+    }
+
     /// Stored component dimensions, including zero extents in odd 4:2:0.
     pub fn plane_dimensions(&self, index: usize) -> Option<(u32, u32)> {
         if let Some(plane) = self.plane(index) {
@@ -132,61 +146,109 @@ impl DecodedImage {
         }
     }
 
-    /// Describe native code storage and any supplied external color facts.
+    /// Take the stored nonempty components without copying samples.
     ///
-    /// For odd 4:2:0, use [`Self::plane_dimensions`] for the actual component extents.
-    pub fn frame_info(&self) -> FrameInfo<'_> {
-        let (signal, hdr, origin) = match &self.planes {
-            ImagePlanes::Planar(planar) => {
-                let formats = planar.planes().iter().map(PlaneBuf::format).collect();
-                let signal = PlanarInfo::new(Cow::Owned(formats))
-                    .with_crop_origin(planar.crop_origin())
-                    .with_chroma_siting(planar.chroma_siting())
-                    .with_color(planar.color().map(Cow::Borrowed))
-                    .with_matrix_coefficients(planar.matrix_coefficients())
-                    .with_range_override(planar.range_override())
-                    .with_alpha_override(planar.alpha_override());
-                (signal, planar.hdr(), planar.origin())
-            }
-            ImagePlanes::Floor420 { declaration, .. } => {
-                if let Some(info) = declaration {
-                    let planar = info.planar_info().expect("stored planar declaration");
-                    let signal = PlanarInfo::new(Cow::Borrowed(&planar.planes))
-                        .with_crop_origin(planar.crop_origin)
-                        .with_chroma_siting(planar.chroma_siting)
-                        .with_color(planar.color.as_deref().map(Cow::Borrowed))
-                        .with_matrix_coefficients(planar.matrix_coefficients)
-                        .with_range_override(planar.range_override)
-                        .with_alpha_override(planar.alpha_override);
-                    (signal, info.hdr.clone(), info.origin.as_deref())
-                } else {
-                    let formats = plane_formats(
-                        FrameDataType::Yuv420,
-                        self.bitdepth(),
-                        self.planes()[0].format().sample(),
-                    )
-                    .expect("decoded formats");
-                    (
-                        PlanarInfo::new(Cow::Owned(formats.to_vec())),
-                        Default::default(),
-                        None,
-                    )
-                }
-            }
-        };
-        FrameInfo::new(self.width(), self.height(), SignalInfo::Planar(signal))
-            .with_hdr(hdr)
-            .with_origin(origin.map(Cow::Borrowed))
+    /// Read frame metadata and the dimensions of empty components before
+    /// consuming the image when they are needed alongside the planes.
+    pub fn into_planes(self) -> Vec<PlaneBuf> {
+        match self.planes {
+            ImagePlanes::Planar(planar) => planar.into_planes(),
+            ImagePlanes::Floor420 { planes, .. } => planes,
+        }
+    }
+
+    /// Describe the image as a complete zenpixels frame.
+    ///
+    /// Returns `None` for odd 4:2:0 because the shared declaration implies
+    /// ceil-sized chroma. Read the actual geometry and color through the
+    /// component and color accessors.
+    pub fn frame_info(&self) -> Option<FrameInfo<'_>> {
+        let planar = self.as_planar()?;
+        let formats = planar.planes().iter().map(PlaneBuf::format).collect();
+        let signal = PlanarInfo::new(Cow::Owned(formats))
+            .with_crop_origin(planar.crop_origin())
+            .with_chroma_siting(planar.chroma_siting())
+            .with_color(planar.color().map(Cow::Borrowed))
+            .with_matrix_coefficients(planar.matrix_coefficients())
+            .with_range_override(planar.range_override())
+            .with_alpha_override(planar.alpha_override());
+        Some(
+            FrameInfo::new(self.width(), self.height(), SignalInfo::Planar(signal))
+                .with_hdr(planar.hdr())
+                .with_origin(planar.origin().map(Cow::Borrowed)),
+        )
+    }
+
+    fn odd_declaration(&self) -> Option<&FrameInfo<'static>> {
+        match &self.planes {
+            ImagePlanes::Floor420 { declaration, .. } => declaration.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn odd_planar_info(&self) -> Option<&PlanarInfo<'_>> {
+        self.odd_declaration()?.planar_info()
+    }
+
+    /// Active color interpretation from an external declaration, when supplied.
+    pub fn color(&self) -> Option<&ColorSpace> {
+        self.as_planar()
+            .and_then(PlanarBuf::color)
+            .or_else(|| self.odd_planar_info()?.color.as_deref())
+    }
+
+    /// External HDR metadata, when nonempty.
+    pub fn hdr_ref(&self) -> Option<&HdrMetadata> {
+        self.as_planar().and_then(PlanarBuf::hdr_ref).or_else(|| {
+            self.odd_declaration()
+                .map(|info| &info.hdr)
+                .filter(|hdr| !hdr.is_empty())
+        })
+    }
+
+    /// External provenance of the source color description.
+    pub fn origin(&self) -> Option<&ColorOrigin> {
+        self.as_planar()
+            .and_then(PlanarBuf::origin)
+            .or_else(|| self.odd_declaration()?.origin.as_deref())
+    }
+
+    /// External matrix coefficients, when supplied.
+    pub fn matrix_coefficients(&self) -> Option<MatrixCoefficients> {
+        self.as_planar()
+            .and_then(PlanarBuf::matrix_coefficients)
+            .or_else(|| self.odd_planar_info()?.matrix_coefficients)
+    }
+
+    /// Explicit signal range override, when supplied.
+    pub fn range_override(&self) -> Option<SignalRange> {
+        self.as_planar()
+            .and_then(PlanarBuf::range_override)
+            .or_else(|| self.odd_planar_info()?.range_override)
+    }
+
+    /// Absolute luma crop origin declared for the stored image.
+    pub fn crop_origin(&self) -> (u32, u32) {
+        self.as_planar()
+            .map(PlanarBuf::crop_origin)
+            .or_else(|| self.odd_planar_info().map(|info| info.crop_origin))
+            .unwrap_or((0, 0))
+    }
+
+    /// External chroma siting, or unknown when undeclared.
+    pub fn chroma_siting(&self) -> ChromaSiting {
+        self.as_planar()
+            .map(PlanarBuf::chroma_siting)
+            .or_else(|| self.odd_planar_info().map(|info| info.chroma_siting))
+            .unwrap_or(ChromaSiting::Unknown)
     }
 }
 
 pub(crate) fn plane_formats(
     data_type: FrameDataType,
     bitdepth: u32,
-    sample: zenpixels::SampleType,
-) -> Option<[zenpixels::PlaneFormat; 3]> {
-    use zenpixels::{BitPacking, PlaneFormat, PlaneRole, SampleType};
-
+    sample: SampleType,
+) -> Option<[PlaneFormat; 3]> {
     let packing = match (sample, bitdepth) {
         (SampleType::U8, 8) | (SampleType::U16, 16) => BitPacking::Full,
         (SampleType::U16, 8..=15) => BitPacking::lsb(bitdepth as u8)?,
@@ -1686,6 +1748,16 @@ mod stream_variants {
         assert_eq!((width, height), (64, 64));
         let pixels = output.pixels();
         let native = decode(EVENK, &Limits::default(), None).unwrap();
+        let info = native.frame_info().unwrap();
+        assert_eq!((info.width, info.height), (width, height));
+        assert!(
+            info.planar_info()
+                .unwrap()
+                .planes
+                .iter()
+                .copied()
+                .eq(native.planes().iter().map(PlaneBuf::format))
+        );
         for (c, plane) in native.planes().iter().enumerate() {
             for y in 0..height {
                 assert!(

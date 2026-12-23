@@ -34,8 +34,11 @@ let first_plane = image.plane(0).expect("decoded luma or red");
 each frame. It owns zenpixels planes with eight-bit codes in U8 and higher
 precisions in right-aligned U16. Use `as_planar()` to borrow a `PlanarBuf` and
 pass its view directly to the planar encoder. For odd 4:2:0, use `planes()`
-and `plane_dimensions(index)` to read the actual floor-sized chroma. Supply an
-external zenpixels `FrameInfo` to attach color and HDR facts.
+and `plane_dimensions(index)` to read the actual floor-sized chroma. Use
+`into_planes()` to take those buffers without copying. Supply an external
+zenpixels `FrameInfo` to attach color and HDR facts. Decoded frames expose
+these facts through their color accessors, including when the plane grid
+prevents a complete zenpixels frame declaration.
 
 `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`.
 

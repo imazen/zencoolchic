@@ -171,6 +171,10 @@ and right-aligned U16 can declare eight significant bits. The lossy decoder
 drops external claims about sample content. A native decode without a
 declaration leaves color unspecified. For odd 4:2:0, use `DecodedImage::planes`
 and `DecodedImage::plane_dimensions` to read the floor-sized components.
+`DecodedImage::into_planes` transfers the actual buffers. Use the image's
+color, HDR and chroma accessors for the external facts. `frame_info()`
+returns a complete shared declaration only when its geometry matches the
+stored samples.
 
 For packed RGB decoding through zencodec, provide an external packed `FrameInfo`
 with `CoolChicDecodeJob::with_frame_info`. In video it must match every frame.

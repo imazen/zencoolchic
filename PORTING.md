@@ -165,16 +165,17 @@ non-separable `kron(w, wᵀ)` upsampling kernels. The port follows that path.
 
 ## zencodec bridge
 
-The optional `zencodec` feature adds header-only probing, RGB8/RGB16 decode and custom
-`coolchic` format registration. Add `encoder` for public trainer-backed encode configurations.
+The `zencodec` bridge provides header-only probing, RGB8/RGB16 decode and custom
+`coolchic` format registration in every build. The `encoder` feature adds the
+trainer-backed encode configurations.
 The registered eight-byte still header is `00 10 01 00 00 00 80 00`: the 16-bit header-length
 field starts after three 12-bit fields, not at a byte boundary. This was checked against
 upstream's kodim14 stream and the writer's output. Detection is heuristic, not magic.
 
-RGB8 sRGB is the only encode descriptor. Nonidentity metadata orientation is baked through
-`zenpixels-convert`; YUV, HDR, other descriptors and video are refused. Finite working-memory
-budgets are refused because this codec has no complete heap accounting; it does not advertise
-memory-limit enforcement. Input/output bytes, dimensions, pixels and frames are checked.
+The packed bridge encodes RGB8 sRGB stills and animations. It bakes nonidentity orientation
+through `zenpixels-convert`. Use the native planar API for YUV and high-depth HDR encode.
+The bridge checks input/output bytes, dimensions, pixels and frames. It uses conservative
+working-memory estimates to preflight requests with a supplied memory budget.
 Cancellation reaches each training iteration, network quantization/RDOQ candidate and decode
 grid/stage. A whole convolution or latent grid is not interruptible. Quality mapping and
 resource estimates are uncalibrated/unknown, respectively.

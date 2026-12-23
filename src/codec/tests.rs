@@ -1024,11 +1024,13 @@ fn hdr_rgb_bridge_keeps_codes_and_external_color_separate_from_probe() {
 #[test]
 fn native_decode_keeps_real_odd_chroma_geometry() {
     use alloc::borrow::Cow;
-    use zenpixels::{FrameInfo, PlanarInfo, SignalInfo};
+    use zenpixels::{ChromaSiting, FrameInfo, PlanarInfo, SignalInfo};
     let bytes = fixture_at(FrameDataType::Yuv420, 8, 3, 5);
     let limits = crate::Limits::default();
     let formats = crate::decode::plane_formats(FrameDataType::Yuv420, 8, SampleType::U8).unwrap();
     let signal = PlanarInfo::new(Cow::Borrowed(&formats))
+        .with_crop_origin((2, 4))
+        .with_chroma_siting(ChromaSiting::TopLeft)
         .with_matrix_coefficients(Some(zenpixels::MatrixCoefficients::BT2020_NCL))
         .with_range_override(Some(zenpixels::SignalRange::Narrow));
     let info = FrameInfo::new(5, 3, SignalInfo::Planar(signal));
@@ -1048,15 +1050,20 @@ fn native_decode_keeps_real_odd_chroma_geometry() {
         assert_eq!(pic.plane_dimensions(2), Some((2, 1)));
         assert_eq!(pic.plane(1).unwrap().row(0), [85, 85]);
         assert_eq!(pic.plane(2).unwrap().row(0), [184, 184]);
-        let context = pic.frame_info();
-        let signal = context.planar_info().unwrap();
         assert_eq!(
-            signal.matrix_coefficients,
+            pic.matrix_coefficients(),
             Some(zenpixels::MatrixCoefficients::BT2020_NCL)
         );
-        assert_eq!(signal.range_override, Some(zenpixels::SignalRange::Narrow));
+        assert_eq!(pic.range_override(), Some(zenpixels::SignalRange::Narrow));
+        assert_eq!(pic.chroma_siting(), ChromaSiting::TopLeft);
+        assert_eq!(pic.crop_origin(), (2, 4));
+        assert!(pic.frame_info().is_none());
         assert!(pic.as_planar().is_none());
-        assert!(pic.into_planar().is_err());
+        let cb = pic.plane(1).unwrap().row(0).as_ptr();
+        let planes = pic.into_planar().unwrap_err().into_planes();
+        assert_eq!(planes.len(), 3);
+        assert_eq!((planes[1].width(), planes[1].height()), (2, 1));
+        assert_eq!(planes[1].row(0).as_ptr(), cb);
     }
 
     let empty_chroma = fixture_at(FrameDataType::Yuv420, 8, 3, 1);
@@ -1065,7 +1072,39 @@ fn native_decode_keeps_real_odd_chroma_geometry() {
     assert_eq!(pic.plane_dimensions(2), Some((0, 1)));
     assert!(pic.plane(1).is_none());
     assert!(pic.plane(2).is_none());
-    assert_eq!(pic.frame_info().planar_info().unwrap().planes.len(), 3);
+    assert_eq!(pic.plane_format(1), Some(formats[1]));
+    assert_eq!(pic.plane_format(2), Some(formats[2]));
+    assert!(pic.plane_format(3).is_none());
+    assert!(pic.frame_info().is_none());
+    assert_eq!(pic.into_planes().len(), 1);
+}
+
+#[test]
+fn floor_chroma_keeps_external_hdr_without_a_shared_grid_declaration() {
+    use zenpixels::{Cicp, ColorOrigin, ContentLightLevel, HdrMetadata, PlanarInfo, SignalInfo};
+
+    let bytes = fixture_at(FrameDataType::Yuv420, 10, 3, 5);
+    let formats = crate::decode::plane_formats(FrameDataType::Yuv420, 10, SampleType::U16).unwrap();
+    let active = ColorSpace::BT2100_PQ;
+    let origin = ColorOrigin::from_cicp(Cicp::SRGB);
+    let hdr = HdrMetadata::new(Some(ContentLightLevel::new(1000, 350)), None);
+    let signal = PlanarInfo::new(Cow::Borrowed(&formats)).with_color(Some(Cow::Borrowed(&active)));
+    let info = FrameInfo::new(5, 3, SignalInfo::Planar(signal))
+        .with_hdr(hdr.clone())
+        .with_origin(Some(Cow::Borrowed(&origin)));
+    let limits = crate::Limits::default();
+    let tagged = crate::decode(&bytes, &limits, Some(&info)).unwrap();
+    let plain = crate::decode(&bytes, &limits, None).unwrap();
+    assert_eq!(tagged.color(), Some(&active));
+    assert_eq!(tagged.origin(), Some(&origin));
+    assert_eq!(tagged.hdr_ref(), Some(&hdr));
+    assert!(tagged.frame_info().is_none());
+    assert!(plain.color().is_none());
+    assert!(plain.hdr_ref().is_none());
+    for (tagged, plain) in tagged.planes().iter().zip(plain.planes()) {
+        assert_eq!(tagged.format().packing(), BitPacking::U10_LSB);
+        assert!(tagged.as_view().rows().eq(plain.as_view().rows()));
+    }
 }
 
 #[test]
