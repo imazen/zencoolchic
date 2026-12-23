@@ -439,7 +439,7 @@ impl Decode for CoolChicDecoder<'_> {
         } else {
             Some(crate::latent::SequentialThreads::install())
         };
-        let picture = crate::decode::decode_checked(
+        let frame = crate::decode::decode_still(
             &self.data,
             &crate::Limits {
                 max_pixels: self
@@ -450,41 +450,43 @@ impl Decode for CoolChicDecoder<'_> {
                     .min(crate::Limits::default().max_pixels),
                 max_frames: 1,
             },
-            stop,
+            &mut || stop.check().map_err(Error::from),
         )?;
-        let buf = rgb_buffer(&picture, self.format, self.job.external.as_ref())?;
+        let buf = rgb_buffer(&frame, self.format, self.job.external.as_ref())?;
         stop.check().map_err(Error::from)?;
         Ok(DecodeOutput::new(buf, self.info))
     }
 }
 
 fn rgb_buffer(
-    picture: &crate::Picture,
+    frame: &crate::decode::DecodedFrame,
     format: PixelFormat,
     external: Option<&FrameInfo<'_>>,
 ) -> Result<PixelBuf, At<CodecError>> {
+    let (width, height, bitdepth) = frame.rgb_geometry()?;
     let wide = format.layout().sample() == SampleType::U16;
-    let promote_rgb8 = wide && picture.bitdepth == 8;
-    let n = picture.width as usize * picture.height as usize;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(n * format.layout().bytes_per_pixel())
-        .map_err(|_| {
-            CodecError::new(Some("zencoolchic"), ResourceError::OutOfMemory.into()).start_at()
-        })?;
-    for i in 0..n {
-        for plane in &picture.planes {
-            let sample = plane[i];
-            if wide {
-                let word = if promote_rgb8 { sample * 257 } else { sample };
-                bytes.extend_from_slice(&word.to_ne_bytes());
-            } else {
-                bytes.push(sample as u8);
+    let promote_rgb8 = wide && bitdepth == 8;
+    let max = ((1u32 << bitdepth) - 1) as f32;
+    let mut buf = PixelBuf::new(width, height, format).map_err(pixel_buffer_error)?;
+    let planes = frame.stored_planes();
+    for y in 0..height {
+        let start = (y * width) as usize;
+        let codes = (start..start + width as usize).flat_map(|i| {
+            planes
+                .iter()
+                .map(move |plane| crate::decode::sample_code(plane[i], max))
+        });
+        let row = buf.row_mut(y);
+        if wide {
+            for (word, code) in row.as_chunks_mut::<2>().0.iter_mut().zip(codes) {
+                *word = (if promote_rgb8 { code * 257 } else { code }).to_ne_bytes();
+            }
+        } else {
+            for (byte, code) in row.iter_mut().zip(codes) {
+                *byte = code as u8;
             }
         }
     }
-    let mut buf = PixelBuf::from_bytes(bytes, picture.width, picture.height, format)
-        .map_err(pixel_buffer_error)?;
     if let Some(info) = external {
         buf = buf.with_hdr(info.hdr.clone());
         if let Some(origin) = info.origin.as_deref() {
@@ -590,23 +592,16 @@ impl zencodec::decode::AnimationFrameDecoder for CoolChicAnimationDecoder {
             .dec
             .frame(i)
             .ok_or(Error::Invalid("uncoded display position"))?;
-        let picture = frame.to_picture();
-        if picture.data_type != FrameDataType::Rgb {
-            return Err(Error::Unsupported("only RGB frames are supported by zencodec").into());
-        }
+        let (width, height, bitdepth) = frame.rgb_geometry()?;
         let preferred = if self.promote_rgb8 {
             &DECODE_FORMATS[1..]
         } else {
             &[]
         };
-        let format =
-            self.job
-                .output_format(picture.width, picture.height, picture.bitdepth, preferred)?;
-        let bytes = u64::from(picture.width)
-            * u64::from(picture.height)
-            * format.layout().bytes_per_pixel() as u64;
+        let format = self.job.output_format(width, height, bitdepth, preferred)?;
+        let bytes = u64::from(width) * u64::from(height) * format.layout().bytes_per_pixel() as u64;
         self.job.limits.check_output_size(bytes).map_err(limit)?;
-        let canvas = rgb_buffer(&picture, format, self.job.external.as_ref())?;
+        let canvas = rgb_buffer(frame, format, self.job.external.as_ref())?;
         self.yield_pos += 1;
         let canvas = self.canvas.insert(canvas);
         Ok(Some(zencodec::decode::AnimationFrame::new(

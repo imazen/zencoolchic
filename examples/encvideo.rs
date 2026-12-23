@@ -17,6 +17,11 @@ fn read_ppm(data: &[u8]) -> (u32, u32, &[u8]) {
         fields.push(String::from_utf8_lossy(&data[s..i]).to_string());
     }
     assert_eq!(fields[0], "P6");
+    assert_eq!(
+        fields[3].parse::<u16>().unwrap(),
+        255,
+        "only RGB8 PPM with maxval 255 is supported"
+    );
     let (w, h): (u32, u32) = (fields[1].parse().unwrap(), fields[2].parse().unwrap());
     (w, h, &data[i + 1..i + 1 + 3 * (w * h) as usize])
 }
@@ -32,46 +37,35 @@ fn main() {
         eprintln!("usage: encvideo out.cool in0.ppm in1.ppm [...] [n_itr]");
         std::process::exit(2);
     }
-    let mut raws = Vec::new();
+    use zenpixels::{PlanarBuf, PlaneFormat, PlaneRole, RowAlign, SampleType};
+
+    let formats = [PlaneRole::R, PlaneRole::G, PlaneRole::B]
+        .map(|role| PlaneFormat::new(role, SampleType::U8));
+    let mut frames = Vec::new();
     let mut dims = (0u32, 0u32);
-    for p in paths.iter() {
+    for p in paths {
         let data = std::fs::read(p).unwrap();
         let (w, h, rgb) = read_ppm(&data);
         if dims == (0, 0) {
             dims = (w, h);
         }
         assert_eq!((w, h), dims, "all frames must share dimensions");
-        raws.push(rgb.to_vec());
+        let mut frame = PlanarBuf::new_zeroed(w, h, &formats, RowAlign::Tight).unwrap();
+        for (channel, plane) in frame.planes_mut().iter_mut().enumerate() {
+            for (y, row) in rgb.chunks_exact(3 * w as usize).enumerate() {
+                for (out, pixel) in plane
+                    .row_mut(y as u32)
+                    .iter_mut()
+                    .zip(row.as_chunks::<3>().0)
+                {
+                    *out = pixel[channel];
+                }
+            }
+        }
+        frames.push(frame);
     }
-    let (w, h) = dims;
-    let npx = w as usize * h as usize;
-    let plane_storage: Vec<Vec<Vec<u16>>> = raws
-        .iter()
-        .map(|rgb| {
-            (0..3)
-                .map(|c| {
-                    (0..npx)
-                        .map(|i| rgb[3 * i + c] as u16)
-                        .collect::<Vec<u16>>()
-                })
-                .collect()
-        })
-        .collect();
-    let frames: Vec<Vec<zencoolchic::unstable::Plane>> = plane_storage
-        .iter()
-        .map(|planes| {
-            planes
-                .iter()
-                .map(|s| zencoolchic::unstable::Plane {
-                    width: w,
-                    height: h,
-                    samples: s,
-                })
-                .collect()
-        })
-        .collect();
-    let views: Vec<&[zencoolchic::unstable::Plane]> = frames.iter().map(|f| f.as_slice()).collect();
-    let n = frames.len() as u32;
+    let views: Vec<_> = frames.iter().map(PlanarBuf::as_view).collect();
+    let n = views.len() as u32;
     let opt = zencoolchic::unstable::TrainOptions {
         n_itr,
         ..Default::default()
@@ -84,9 +78,7 @@ fn main() {
         warp_filter_size: warp,
         ..Default::default()
     };
-    let r = zencoolchic::unstable::encode_video(
-        zencoolchic::FrameDataType::Rgb,
-        8,
+    let r = zencoolchic::unstable::encode_planar_video(
         &views,
         &[0],
         &[n - 1],

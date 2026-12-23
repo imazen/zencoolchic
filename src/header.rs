@@ -118,6 +118,9 @@ pub(crate) struct StructFrame {
     pub index_references: Vec<u32>,
 }
 
+/// The video header carries the frame count in twelve bits.
+pub(crate) const MAX_VIDEO_FRAMES: usize = (1 << 12) - 1;
+
 impl VideoHeader {
     /// Rebuilds the frame order and references implied by `intra_pos` / `p_pos`
     /// (upstream `CodingStructure.compute_coding_struct`): intra frames first in
@@ -130,6 +133,9 @@ impl VideoHeader {
     /// intra or P so every B frame has both a past and a future reference.
     pub(crate) fn coding_structure(&self) -> Result<Vec<StructFrame>> {
         let n = self.n_frames as usize;
+        if n > MAX_VIDEO_FRAMES {
+            return Err(Error::LimitExceeded("frames"));
+        }
         if n == 0 {
             return Err(Error::Invalid("empty coding structure"));
         }
