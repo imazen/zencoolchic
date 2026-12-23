@@ -46,6 +46,45 @@ pub struct Picture {
 }
 
 impl Picture {
+    /// Borrow one stored component as a native zenpixels plane without copying.
+    ///
+    /// Indices are R/G/B for RGB and Y/Cb/Cr for YUV. All samples use native-endian
+    /// `u16` words with the original codes right-aligned. Returns `None` for
+    /// missing, empty or invalid planes.
+    pub fn plane(&self, index: usize) -> Option<zenpixels::PlaneView<'_>> {
+        let formats = plane_formats(self.data_type, self.bitdepth, zenpixels::SampleType::U16)?;
+        let (width, height) = *self.plane_dims.get(index)?;
+        let samples = self.planes.get(index)?;
+        if u64::from(width) * u64::from(height) != samples.len() as u64 {
+            return None;
+        }
+        zenpixels::PlaneView::from_samples(samples, width, height, *formats.get(index)?).ok()
+    }
+
+    /// Borrow all three stored components as a native zenpixels planar image.
+    ///
+    /// Cool-chic carries component codes but no color profile, matrix or
+    /// video-range signal. Odd-sized 4:2:0 pictures store floor-sized chroma,
+    /// which zenpixels cannot describe as a full-frame 4:2:0 grid. Use
+    /// [`Self::plane`] or the stored samples and dimensions for those pictures.
+    pub fn as_planar_view(&self) -> Result<zenpixels::PlanarView<'_>> {
+        if self.data_type == FrameDataType::Yuv420
+            && (!self.width.is_multiple_of(2) || !self.height.is_multiple_of(2))
+        {
+            return Err(Error::Unsupported("odd-sized 4:2:0 planar view"));
+        }
+        let error = Error::InvalidArgument("invalid picture planes");
+        if self.planes.len() != 3 || self.plane_dims.len() != 3 {
+            return Err(error);
+        }
+        let planes = [
+            self.plane(0).ok_or_else(|| error.clone())?,
+            self.plane(1).ok_or_else(|| error.clone())?,
+            self.plane(2).ok_or_else(|| error.clone())?,
+        ];
+        zenpixels::PlanarView::new(self.width, self.height, &planes).map_err(|_| error)
+    }
+
     /// Interleaved 8-bit RGB, for 8-bit RGB pictures.
     pub fn to_rgb8(&self) -> Option<Vec<u8>> {
         if self.data_type != FrameDataType::Rgb || self.bitdepth != 8 {
@@ -60,6 +99,36 @@ impl Picture {
         }
         Some(out)
     }
+}
+
+pub(crate) fn plane_formats(
+    data_type: FrameDataType,
+    bitdepth: u32,
+    sample: zenpixels::SampleType,
+) -> Option<[zenpixels::PlaneFormat; 3]> {
+    use zenpixels::{BitPacking, PlaneFormat, PlaneRole, SampleType};
+
+    let packing = match (sample, bitdepth) {
+        (SampleType::U8, 8) | (SampleType::U16, 16) => BitPacking::Full,
+        (SampleType::U16, 8..=15) => BitPacking::lsb(bitdepth as u8)?,
+        _ => return None,
+    };
+    let roles = match data_type {
+        FrameDataType::Rgb => [PlaneRole::R, PlaneRole::G, PlaneRole::B],
+        FrameDataType::Yuv420 | FrameDataType::Yuv444 => {
+            [PlaneRole::Y, PlaneRole::Cb, PlaneRole::Cr]
+        }
+        FrameDataType::Flow => return None,
+    };
+    let mut planes = roles.map(|role| PlaneFormat::new(role, sample));
+    for plane in &mut planes {
+        *plane = plane.try_with_packing(packing).ok()?;
+    }
+    if data_type == FrameDataType::Yuv420 {
+        planes[1] = planes[1].with_subsampling_420();
+        planes[2] = planes[2].with_subsampling_420();
+    }
+    Some(planes)
 }
 
 /// Intermediate results of a decode, for parity tests and inspection.

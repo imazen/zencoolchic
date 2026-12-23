@@ -1,9 +1,10 @@
 use super::*;
 use alloc::{sync::Arc, vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
+use zencodec::animation::FrameDuration;
 use zencodec::decode::{AnimationFrameDecoder, StreamingDecode};
 use zencodec::encode::{AnimationFrameEncoder, EncodeJob, Encoder, EncoderConfig};
-use zenpixels::PixelSlice;
+use zenpixels::PixelBuf;
 
 fn fixture(kind: FrameDataType, depth: u32) -> Vec<u8> {
     fixture_at(kind, depth, 3, 4)
@@ -169,12 +170,12 @@ fn trait_decode_matches_native_and_u16_negotiation() {
         assert_eq!((out.width(), out.height()), (4, 3));
         if depth == 8 {
             assert_eq!(
-                out.pixels().contiguous_bytes().as_ref(),
+                out.pixels().as_contiguous_bytes().unwrap(),
                 native.to_rgb8().unwrap()
             );
             let wide = CoolChicDecoderConfig
                 .job()
-                .decoder(Cow::Borrowed(&bytes), &[PixelDescriptor::RGB16_SRGB])
+                .decoder(Cow::Borrowed(&bytes), &[PixelFormat::RGB16_SRGB])
                 .unwrap()
                 .decode()
                 .unwrap();
@@ -184,9 +185,9 @@ fn trait_decode_matches_native_and_u16_negotiation() {
                 .iter()
                 .flat_map(|&v| (u16::from(v) * 257).to_ne_bytes())
                 .collect();
-            assert_eq!(wide.pixels().contiguous_bytes().as_ref(), want);
+            assert_eq!(wide.pixels().as_contiguous_bytes().unwrap(), want);
         } else {
-            assert_eq!(out.pixels().descriptor(), PixelDescriptor::RGB16_SRGB);
+            assert_eq!(out.pixels().format(), &PixelFormat::RGB16_SRGB);
             let max = (1u64 << depth) - 1;
             let expected: Vec<u8> = (0..12)
                 .flat_map(|i| {
@@ -195,7 +196,7 @@ fn trait_decode_matches_native_and_u16_negotiation() {
                     })
                 })
                 .collect();
-            assert_eq!(out.pixels().contiguous_bytes().as_ref(), expected);
+            assert_eq!(out.pixels().as_contiguous_bytes().unwrap(), expected);
             assert!(expected.iter().any(|&b| b != 0));
         }
         zencodec_testkit::check_decode_truncation_series(CoolChicDecoderConfig, &bytes).unwrap();
@@ -307,9 +308,13 @@ fn animation_encode_round_trips_through_animation_decoder() {
         .animation_frame_encoder()
         .unwrap();
     for (i, f) in frames.iter().enumerate() {
-        let buf = PixelBuffer::from_vec(f.clone(), w, h, PixelDescriptor::RGB8_SRGB).unwrap();
-        enc.push_frame(buf.as_slice(), if i == 0 { 100 } else { 50 }, None)
-            .unwrap();
+        let buf = PixelBuf::from_bytes(f.clone(), w, h, PixelFormat::RGB8_SRGB).unwrap();
+        enc.push_frame(
+            buf.as_view(),
+            FrameDuration::from_millis(if i == 0 { 100 } else { 50 }),
+            None,
+        )
+        .unwrap();
     }
     let out = enc.finish(None).unwrap();
     let stream = out.data();
@@ -323,7 +328,7 @@ fn animation_encode_round_trips_through_animation_decoder() {
         let f = dec.render_next_frame(None).unwrap().expect("frame");
         assert_eq!(f.frame_index(), i as u32);
         let got = f.pixels();
-        assert_eq!((got.width(), got.rows()), (w, h));
+        assert_eq!((got.width(), got.height()), (w, h));
     }
     assert!(dec.render_next_frame(None).unwrap().is_none());
 }
@@ -333,9 +338,10 @@ fn animation_encode_rejects_mismatched_dims_and_zero_frames() {
     let (w, h) = (8u32, 8u32);
     let rgb = vec![9u8; (3 * w * h) as usize];
     let mut enc = fast_config().job().animation_frame_encoder().unwrap();
-    let buf = PixelBuffer::from_vec(rgb.clone(), w, h, PixelDescriptor::RGB8_SRGB).unwrap();
-    enc.push_frame(buf.as_slice(), 0, None).unwrap();
-    let other = PixelBuffer::from_vec(
+    let buf = PixelBuf::from_bytes(rgb.clone(), w, h, PixelFormat::RGB8_SRGB).unwrap();
+    enc.push_frame(buf.as_view(), FrameDuration::from_millis(0), None)
+        .unwrap();
+    let other = PixelBuf::from_bytes(
         {
             let mut v = rgb;
             v.resize(3 * w as usize * (h as usize + 2), 0);
@@ -343,10 +349,13 @@ fn animation_encode_rejects_mismatched_dims_and_zero_frames() {
         },
         w,
         h + 2,
-        PixelDescriptor::RGB8_SRGB,
+        PixelFormat::RGB8_SRGB,
     )
     .unwrap();
-    assert!(enc.push_frame(other.as_slice(), 0, None).is_err());
+    assert!(
+        enc.push_frame(other.as_view(), FrameDuration::from_millis(0), None)
+            .is_err()
+    );
     let e = fast_config()
         .job()
         .animation_frame_encoder()
@@ -363,11 +372,11 @@ fn animation_encode_rejects_mismatched_dims_and_zero_frames() {
 #[test]
 fn encode_memory_budget_checked_once_dims_known() {
     let (w, h) = (8u32, 8u32);
-    let buf = PixelBuffer::from_vec(
+    let buf = PixelBuf::from_bytes(
         vec![3u8; (3 * w * h) as usize],
         w,
         h,
-        PixelDescriptor::RGB8_SRGB,
+        PixelFormat::RGB8_SRGB,
     )
     .unwrap();
     // Tiny budgets refuse at encode() time — after dims are parsed, before
@@ -377,7 +386,7 @@ fn encode_memory_budget_checked_once_dims_known() {
         .with_limits(ResourceLimits::none().with_max_memory(1))
         .encoder()
         .unwrap()
-        .encode(buf.as_slice())
+        .encode(buf.as_view())
         .err()
         .unwrap();
     assert_eq!(category(e), ResourceError::Limits(LimitKind::Memory).into());
@@ -387,7 +396,7 @@ fn encode_memory_budget_checked_once_dims_known() {
         .with_limits(ResourceLimits::none().with_max_memory(1 << 26))
         .encoder()
         .unwrap()
-        .encode(buf.as_slice())
+        .encode(buf.as_view())
         .unwrap();
     // Animation: the check lands on finish(), once the frame count is known.
     let mut enc = fast_config()
@@ -395,7 +404,8 @@ fn encode_memory_budget_checked_once_dims_known() {
         .with_limits(ResourceLimits::none().with_max_memory(1))
         .animation_frame_encoder()
         .unwrap();
-    enc.push_frame(buf.as_slice(), 0, None).unwrap();
+    enc.push_frame(buf.as_view(), FrameDuration::from_millis(0), None)
+        .unwrap();
     let e = enc.finish(None).err().unwrap();
     assert_eq!(category(e), ResourceError::Limits(LimitKind::Memory).into());
 }
@@ -418,15 +428,15 @@ impl Stop for CancelAfter {
 #[test]
 fn cancellation_reaches_the_training_loop_and_decode_grid_loop() {
     let polls = Arc::new(AtomicUsize::new(0));
-    let stop = zencodec::StopToken::new(CancelAfter {
+    let stop = SharedPulse::new(zencodec::how_far::StopOnly::new(CancelAfter {
         polls: polls.clone(),
         max: 24,
-    });
+    }));
     let data = [128u8; 36];
-    let pixels = PixelSlice::new(&data, 4, 3, 12, PixelDescriptor::RGB8_SRGB).unwrap();
+    let pixels = PixelView::new(&data, 4, 3, 12, PixelFormat::RGB8_SRGB).unwrap();
     let e = fast_config()
         .job()
-        .with_stop(stop)
+        .with_pulse(stop)
         .encoder()
         .unwrap()
         .encode(pixels)
@@ -438,13 +448,13 @@ fn cancellation_reaches_the_training_loop_and_decode_grid_loop() {
     assert_eq!(polls.load(Ordering::SeqCst), 25);
     let bytes = fixture(FrameDataType::Rgb, 8);
     let polls = Arc::new(AtomicUsize::new(0));
-    let stop = zencodec::StopToken::new(CancelAfter {
+    let stop = SharedPulse::new(zencodec::how_far::StopOnly::new(CancelAfter {
         polls: polls.clone(),
         max: 5,
-    });
+    }));
     let e = CoolChicDecoderConfig
         .job()
-        .with_stop(stop)
+        .with_pulse(stop)
         .decoder(Cow::Borrowed(&bytes), &[])
         .unwrap()
         .decode()
@@ -484,24 +494,31 @@ fn quality_effort_and_invalid_config() {
 #[test]
 fn encoder_input_and_limits_are_checked() {
     for d in [
-        PixelDescriptor::RGB16_SRGB,
-        PixelDescriptor::RGB8,
-        PixelDescriptor::RGBF32_LINEAR,
-        PixelDescriptor::RGBA8_SRGB,
+        PixelFormat::RGB16_SRGB,
+        PixelFormat::new(
+            zenpixels::SampleLayout::RGB8,
+            zenpixels::ColorSpace::rgb_full(
+                zenpixels::Primaries::Unknown,
+                zenpixels::Transfer::Unknown,
+            ),
+        )
+        .unwrap(),
+        PixelFormat::RGBF32_LINEAR,
+        PixelFormat::RGBA8_SRGB,
     ] {
-        let buf = PixelBuffer::new(4, 3, d);
+        let buf = PixelBuf::new(4, 3, d).unwrap();
         let e = fast_config()
             .job()
             .encoder()
             .unwrap()
-            .encode(buf.as_slice())
+            .encode(buf.as_view())
             .unwrap_err();
         assert_eq!(
             category(e),
             RequestError::Unsupported(UnsupportedOperation::PixelFormat).into()
         );
     }
-    let buf = PixelBuffer::new(4, 3, PixelDescriptor::RGB8_SRGB);
+    let buf = PixelBuf::new(4, 3, PixelFormat::RGB8_SRGB).unwrap();
     for (l, k) in [
         (
             ResourceLimits::none().with_max_pixels(11),
@@ -521,7 +538,7 @@ fn encoder_input_and_limits_are_checked() {
             .with_limits(l)
             .encoder()
             .unwrap()
-            .encode(buf.as_slice())
+            .encode(buf.as_view())
             .unwrap_err();
         assert_eq!(category(e), ResourceError::Limits(k).into());
     }
@@ -542,8 +559,8 @@ fn tiny_encode_round_trip_and_stride_determinism() {
             .encode(pixels)
             .unwrap()
     };
-    let a = run(PixelSlice::new(&packed, 4, 3, 12, PixelDescriptor::RGB8_SRGB).unwrap());
-    let b = run(PixelSlice::new(&strided, 4, 3, 15, PixelDescriptor::RGB8_SRGB).unwrap());
+    let a = run(PixelView::new(&packed, 4, 3, 12, PixelFormat::RGB8_SRGB).unwrap());
+    let b = run(PixelView::new(&strided, 4, 3, 15, PixelFormat::RGB8_SRGB).unwrap());
     assert_eq!(a.data(), b.data());
     let single = rayon::ThreadPoolBuilder::new()
         .num_threads(1)
@@ -553,10 +570,10 @@ fn tiny_encode_round_trip_and_stride_determinism() {
         .num_threads(4)
         .build()
         .unwrap();
-    let one = single
-        .install(|| run(PixelSlice::new(&packed, 4, 3, 12, PixelDescriptor::RGB8_SRGB).unwrap()));
+    let one =
+        single.install(|| run(PixelView::new(&packed, 4, 3, 12, PixelFormat::RGB8_SRGB).unwrap()));
     let four = parallel
-        .install(|| run(PixelSlice::new(&packed, 4, 3, 12, PixelDescriptor::RGB8_SRGB).unwrap()));
+        .install(|| run(PixelView::new(&packed, 4, 3, 12, PixelFormat::RGB8_SRGB).unwrap()));
     assert_eq!(one.data(), four.data());
     let native = crate::decode(a.data(), &crate::Limits::default()).unwrap();
     let out = CoolChicDecoderConfig
@@ -566,7 +583,7 @@ fn tiny_encode_round_trip_and_stride_determinism() {
         .decode()
         .unwrap();
     assert_eq!(
-        out.pixels().contiguous_bytes().as_ref(),
+        out.pixels().as_contiguous_bytes().unwrap(),
         native.to_rgb8().unwrap()
     );
     assert_eq!((out.width(), out.height()), (4, 3));
@@ -576,7 +593,7 @@ fn tiny_encode_round_trip_and_stride_determinism() {
         .with_limits(ResourceLimits::none().with_max_output(1))
         .encoder()
         .unwrap()
-        .encode(PixelSlice::new(&packed, 4, 3, 12, PixelDescriptor::RGB8_SRGB).unwrap())
+        .encode(PixelView::new(&packed, 4, 3, 12, PixelFormat::RGB8_SRGB).unwrap())
         .unwrap_err();
     assert_eq!(
         category(e),
@@ -607,18 +624,16 @@ fn push_sink_preserves_pixels_with_strided_destination() {
     impl DecodeRowSink for Sink {
         fn provide_next_buffer(
             &mut self,
-            y: u32,
-            height: u32,
-            width: u32,
-            desc: PixelDescriptor,
-        ) -> Result<zenpixels::PixelSliceMut<'_>, zencodec::decode::SinkError> {
-            let start = y as usize * self.stride;
-            Ok(zenpixels::PixelSliceMut::new(
+            strip: zencodec::decode::RowStrip,
+            format: &PixelFormat,
+        ) -> Result<zenpixels::PixelViewMut<'_>, zencodec::decode::SinkError> {
+            let start = strip.y as usize * self.stride;
+            Ok(zenpixels::PixelViewMut::new(
                 &mut self.bytes[start..],
-                width,
-                height,
+                strip.width,
+                strip.height,
                 self.stride,
-                desc,
+                format.clone(),
             )
             .unwrap())
         }
@@ -672,12 +687,12 @@ fn animation_decoder_yields_display_order_frames() {
     for (i, want) in native.iter().enumerate() {
         let f = dec.render_next_frame(None).unwrap().unwrap();
         assert_eq!(f.frame_index(), i as u32);
-        assert_eq!(f.duration_ms(), 0);
+        assert_eq!(f.duration(), FrameDuration::from_millis(0));
         let got = f.pixels();
-        assert_eq!((got.width(), got.rows()), (16, 16));
-        assert_eq!(got.descriptor(), PixelDescriptor::RGB8_SRGB);
+        assert_eq!((got.width(), got.height()), (16, 16));
+        assert_eq!(got.format(), &PixelFormat::RGB8_SRGB);
         assert_eq!(
-            got.contiguous_bytes().as_ref(),
+            got.as_contiguous_bytes().unwrap(),
             want.to_rgb8().unwrap().as_slice()
         );
     }
@@ -694,7 +709,7 @@ fn animation_decoder_rejects_yuv_and_honors_limits() {
         .unwrap();
     assert_eq!(dec.frame_count(), Some(1));
     let f = dec.render_next_frame(None).unwrap().unwrap();
-    assert_eq!((f.pixels().width(), f.pixels().rows()), (4, 3));
+    assert_eq!((f.pixels().width(), f.pixels().height()), (4, 3));
     assert!(dec.render_next_frame(None).unwrap().is_none());
     for kind in [FrameDataType::Yuv420, FrameDataType::Yuv444] {
         let bytes = fixture(kind, 8);
@@ -731,8 +746,8 @@ fn streaming_batches_cover_the_one_shot_decode() {
     let mut y = 0u32;
     while let Some((off, slice)) = s.next_batch().unwrap() {
         assert_eq!(off, y);
-        y += slice.rows();
-        buf.extend_from_slice(slice.contiguous_bytes().as_ref());
+        y += slice.height();
+        buf.extend_from_slice(slice.as_contiguous_bytes().unwrap());
     }
     assert_eq!(y, 70);
     let one = CoolChicDecoderConfig
@@ -741,13 +756,13 @@ fn streaming_batches_cover_the_one_shot_decode() {
         .unwrap()
         .decode()
         .unwrap();
-    assert_eq!(buf, one.pixels().contiguous_bytes().as_ref());
+    assert_eq!(buf, one.pixels().as_contiguous_bytes().unwrap());
 }
 
 #[test]
 fn sequential_threading_encodes_identical_bytes() {
     let packed: Vec<u8> = (0..36).map(|i| (i * 7) as u8).collect();
-    let pixels = || PixelSlice::new(&packed, 4, 3, 12, PixelDescriptor::RGB8_SRGB).unwrap();
+    let pixels = || PixelView::new(&packed, 4, 3, 12, PixelFormat::RGB8_SRGB).unwrap();
     let parallel = fast_config()
         .job()
         .encoder()
@@ -768,14 +783,14 @@ fn sequential_threading_encodes_identical_bytes() {
 fn orientation_is_baked_before_training_without_a_second_transform() {
     use zencodec::{Metadata, MetadataPolicy, Orientation};
     let packed: Vec<u8> = (0..36).map(|i| (i * 7) as u8).collect();
-    let pixels = PixelSlice::new(&packed, 4, 3, 12, PixelDescriptor::RGB8_SRGB).unwrap();
+    let pixels = PixelView::new(&packed, 4, 3, 12, PixelFormat::RGB8_SRGB).unwrap();
     for ori in Orientation::ALL {
-        let oriented = zenpixels_convert::orient::apply_orientation(pixels.clone(), ori);
+        let oriented = zenpixels_convert::orient::apply_orientation(&pixels, ori).unwrap();
         let expected = fast_config()
             .job()
             .encoder()
             .unwrap()
-            .encode(oriented.as_slice())
+            .encode(oriented.as_view())
             .unwrap();
         for policy in [
             MetadataPolicy::Web,
@@ -784,7 +799,10 @@ fn orientation_is_baked_before_training_without_a_second_transform() {
         ] {
             let actual = fast_config()
                 .job()
-                .with_metadata_policy(Metadata::none().with_orientation(ori), policy)
+                .try_with_orientation_mode(zencodec::encode::EncodeOrientation::Bake)
+                .unwrap()
+                .try_with_metadata_policy(Metadata::none().with_orientation(ori), policy)
+                .unwrap()
                 .encoder()
                 .unwrap()
                 .encode(pixels.clone())
@@ -795,6 +813,41 @@ fn orientation_is_baked_before_training_without_a_second_transform() {
                 (picture.width, picture.height),
                 (oriented.width(), oriented.height())
             );
+        }
+    }
+}
+
+#[test]
+fn animation_keeps_high_precision_when_the_first_frame_is_rgb8() {
+    let mut video = VideoHeader {
+        n_frames: 2,
+        intra_pos: vec![0, 1],
+        p_pos: vec![],
+    }
+    .to_bytes();
+    for (index, depth) in [8, 10].into_iter().enumerate() {
+        let image = fixture(FrameDataType::Rgb, depth);
+        let (_, body) = VideoHeader::parse(&image).unwrap();
+        let (mut frame, payload) = FrameHeader::parse(body).unwrap();
+        frame.display_index = index as u32;
+        video.extend(frame.to_bytes());
+        video.extend_from_slice(payload);
+    }
+    let mut dec = CoolChicDecoderConfig
+        .job()
+        .animation_frame_decoder(Cow::Borrowed(&video), &[])
+        .unwrap();
+    let first = dec.render_next_frame(None).unwrap().unwrap();
+    assert_eq!(first.pixels().format(), &PixelFormat::RGB8_SRGB);
+    let second = dec.render_next_frame(None).unwrap().unwrap();
+    assert_eq!(second.pixels().format(), &PixelFormat::RGB16_SRGB);
+    // Quantized constant synthesis biases are 128, 341 and 739 over 1024.
+    // At 10-bit depth their codes round to 128, 341 and 738, respectively.
+    let expected = [8200, 21845, 47277];
+    for y in 0..3 {
+        let row = second.pixels().row_samples::<u16>(y).unwrap();
+        for &pixel in row.as_chunks::<3>().0 {
+            assert_eq!(pixel, expected);
         }
     }
 }

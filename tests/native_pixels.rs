@@ -1,0 +1,193 @@
+use zencoolchic::{Error, FrameDataType, Picture};
+use zenpixels::{BitPacking, PlaneRole, SampleType};
+
+#[test]
+fn native_plane_views_keep_odd_420_geometry_and_code_values() {
+    let mut picture = Picture {
+        width: 5,
+        height: 3,
+        bitdepth: 10,
+        data_type: FrameDataType::Yuv420,
+        planes: vec![
+            (0..15).map(|v| v * 73).collect(),
+            vec![0, 1023],
+            vec![256, 257],
+        ],
+        plane_dims: vec![(5, 3), (2, 1), (2, 1)],
+    };
+    for (index, role) in [PlaneRole::Y, PlaneRole::Cb, PlaneRole::Cr]
+        .into_iter()
+        .enumerate()
+    {
+        let plane = picture.plane(index).unwrap();
+        assert_eq!((plane.width(), plane.height()), picture.plane_dims[index]);
+        assert_eq!(plane.format().role(), role);
+        assert_eq!(plane.format().sample(), SampleType::U16);
+        assert_eq!(plane.format().packing(), BitPacking::U10_LSB);
+        assert_eq!(
+            plane.format().subsampling_divisors(),
+            if index == 0 { (1, 1) } else { (2, 2) }
+        );
+        assert_eq!(
+            plane.row_as::<u16>(0).unwrap().as_ptr(),
+            picture.planes[index].as_ptr()
+        );
+    }
+    assert_eq!(
+        picture.plane(1).unwrap().row_as::<u16>(0).unwrap(),
+        [0, 1023]
+    );
+    assert_eq!(
+        picture.plane(2).unwrap().row_as::<u16>(0).unwrap(),
+        [256, 257]
+    );
+    assert!(matches!(
+        picture.as_planar_view(),
+        Err(Error::Unsupported(_))
+    ));
+    // A one-pixel luma width leaves zero stored chroma columns.
+    picture.width = 1;
+    picture.planes = vec![vec![0, 512, 1023], vec![], vec![]];
+    picture.plane_dims = vec![(1, 3), (0, 1), (0, 1)];
+    assert_eq!(picture.plane(0).unwrap().row_as::<u16>(2).unwrap(), [1023]);
+    assert!(picture.plane(1).is_none());
+    assert!(picture.plane(3).is_none());
+}
+
+#[cfg(feature = "encoder")]
+#[test]
+fn strided_native_yuv_encodes_like_tight_native_codes() {
+    use zencoolchic::unstable::{
+        Plane, TrainOptions, VideoOptions, encode_frame, encode_planar, encode_planar_video,
+    };
+    use zenpixels::{PlanarView, PlaneFormat, PlaneView, SampleStride, SignalRange};
+
+    let opt = TrainOptions {
+        arch: 3,
+        n_itr: 2000,
+        rdoq: false,
+        ..Default::default()
+    };
+    for (depth, packing, max) in [
+        (10, BitPacking::U10_LSB, 1023),
+        (16, BitPacking::Full, 65535),
+    ] {
+        let y = [0, max, 256, 257, max, 255, 1, 0];
+        let cb = [max, 0];
+        let cr = [256, 257];
+        // Padding is out of range at 10 bits and must be skipped, including between chroma rows.
+        let padded_y = [0, max, 65535, 256, 257, 65535, max, 255, 65535, 1, 0];
+        let padded_cb = [max, 65535, 0];
+        let padded_cr = [256, 65535, 257];
+        let make = |samples, width, stride, role| {
+            let fmt = PlaneFormat::new(role, SampleType::U16)
+                .try_with_packing(packing)
+                .unwrap();
+            let fmt = if role == PlaneRole::Y {
+                fmt
+            } else {
+                fmt.with_subsampling_420()
+            };
+            PlaneView::from_samples_strided(
+                samples,
+                width,
+                if width == 2 { 4 } else { 2 },
+                SampleStride(stride),
+                fmt,
+            )
+        };
+        // A narrow 2×4 luma frame gives two 1×2 chroma planes.
+        let planes = [
+            // Use a separate strided representation of the same active codes.
+            make(&padded_y, 2, 3, PlaneRole::Y).unwrap(),
+            make(&padded_cb, 1, 2, PlaneRole::Cb).unwrap(),
+            make(&padded_cr, 1, 2, PlaneRole::Cr).unwrap(),
+        ];
+        let view = PlanarView::new(2, 4, &[planes[2], planes[0], planes[1]]).unwrap();
+        let tight = [
+            Plane {
+                width: 2,
+                height: 4,
+                samples: &y,
+            },
+            Plane {
+                width: 1,
+                height: 2,
+                samples: &cb,
+            },
+            Plane {
+                width: 1,
+                height: 2,
+                samples: &cr,
+            },
+        ];
+        let expected =
+            encode_frame(FrameDataType::Yuv420, depth, &tight, &opt, &mut |_| {}).unwrap();
+        let actual = encode_planar(view.clone(), &opt, &mut |_| {}).unwrap();
+        assert_eq!(actual.bitstream, expected.bitstream);
+        let picture = zencoolchic::decode(&actual.bitstream, &Default::default()).unwrap();
+        let decoded = picture.as_planar_view().unwrap();
+        assert_eq!(picture.bitdepth, u32::from(depth));
+        assert_eq!(decoded.crop_origin(), (0, 0));
+        assert_eq!(decoded.effective_range(), None);
+        assert!(decoded.color().is_none());
+        for (plane, source) in decoded.planes().iter().zip(planes) {
+            assert_eq!(plane.format(), source.format());
+            assert_eq!(
+                (plane.width(), plane.height()),
+                (source.width(), source.height())
+            );
+        }
+        assert!(matches!(
+            encode_planar(
+                view.clone().with_range_override(SignalRange::Narrow),
+                &opt,
+                &mut |_| {}
+            ),
+            Err(Error::InvalidArgument(_))
+        ));
+        if depth == 10 {
+            let video = encode_planar_video(
+                &[view],
+                &[0],
+                &[],
+                &opt,
+                &mut VideoOptions::default(),
+                &mut |_| {},
+            )
+            .unwrap();
+            assert_eq!(video.bitstream, expected.bitstream);
+        }
+    }
+}
+
+#[cfg(feature = "encoder")]
+#[test]
+fn packed_and_planar_rgb_read_only_the_active_rows() {
+    use zencoolchic::unstable::{TrainOptions, encode_pixels, encode_planar, encode_rgb8};
+    use zenpixels::{PixelFormat, PixelView, PlanarView, PlaneFormat, PlaneView};
+
+    let opt = TrainOptions {
+        arch: 3,
+        n_itr: 2000,
+        rdoq: false,
+        ..Default::default()
+    };
+    let tight = [0, 255, 7, 255, 0, 19, 23, 127, 255];
+    let padded = [0, 255, 7, 155, 155, 255, 0, 19, 155, 155, 23, 127, 255];
+    let view = PixelView::new(&padded, 1, 3, 5, PixelFormat::RGB8_SRGB).unwrap();
+    let expected = encode_rgb8(&tight, 1, 3, &opt, &mut |_| {}).unwrap();
+    let actual = encode_pixels(view, &opt, &mut |_| {}).unwrap();
+    assert_eq!(actual.bitstream, expected.bitstream);
+    let plane = |bytes, role| {
+        PlaneView::new(bytes, 1, 3, 2, PlaneFormat::new(role, SampleType::U8)).unwrap()
+    };
+    let planes = [
+        plane(&[7, 155, 19, 155, 255], PlaneRole::B),
+        plane(&[0, 155, 255, 155, 23], PlaneRole::R),
+        plane(&[255, 155, 0, 155, 127], PlaneRole::G),
+    ];
+    let frame = PlanarView::new(1, 3, &planes).unwrap();
+    let actual = encode_planar(frame, &opt, &mut |_| {}).unwrap();
+    assert_eq!(actual.bitstream, expected.bitstream);
+}

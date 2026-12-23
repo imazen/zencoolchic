@@ -16,7 +16,7 @@ or within the documented float bound, custom non-preset cfgs decode upstream
 streams both directions, and upstream's own decoder round-trips our streams.
 Deliberate non-goals remain upstream's workflow surface — GPU/torch, checkpoint
 /resume, `.pt` import, `--coding_idx`/`--debug`/`--nobitstream` CLI conveniences
-— plus YUV through the zencodec bridge (inexpressible in `PixelDescriptor`)
+— plus YUV through the packed RGB zencodec bridge
 and >10-bit upstream goldens (upstream's encoder input caps at 8/10-bit).
 
 ## Start here
@@ -185,9 +185,8 @@ Encode-side `max_memory_bytes` is likewise honored via `decode::estimate_encode_
 (same payload terms plus gradients, SOAP preconditioner pairs and eigensolver
 transients, f32 latents and backward activations, retained references), checked
 once frame dimensions are known — at `encode()` for stills and `finish()` for
-animations. Still refused: YUV output (`PixelDescriptor` has no YCbCr layout or
-subsampling carrier). RGB streams have no
-color metadata carrier; the bridge assumes sRGB. Fallible allocation coverage
+animations. Use the native planar API for YUV samples. RGB streams have no
+color metadata carrier, so the bridge assumes sRGB. Fallible allocation coverage
 remains engineering work. Decode cancellation is checked per ARM raster diagonal,
 per upsampling step and per synthesis output channel; encode checks each training
 iteration, quantization candidate and RDOQ candidate — a single candidate
