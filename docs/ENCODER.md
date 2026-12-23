@@ -21,7 +21,9 @@ Use `encode_pixels` with a `zenpixels::PixelView` for packed sRGB8 and
 RGB, YUV 4:4:4 and even-sized YUV 4:2:0. These functions accept padded or banded
 rows. Planar roles determine channel order. The planes must agree on storage,
 packing and precision. Use full-width U8 for 8-bit input and right-aligned U16
-for 8–16-bit input. Cool-chic carries sample codes and subsampling. Color
+for 8–16-bit input. LSB-packed input ignores unused high bits. The legacy
+u16 slice APIs validate the whole sample value against the selected depth.
+Cool-chic carries sample codes and subsampling. Color
 metadata, signal range and chroma siting are unspecified in the stream.
 
 `TrainOptions::latent_res = Some((lo, hi))` starts the latent grids below full

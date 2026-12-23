@@ -178,6 +178,7 @@ pub fn encode_pixels(
 ///
 /// Plane roles, subsampling and packing specify the stream layout and depth.
 /// Accepts U8 or right-aligned U16 codes with a common precision of 8–16 bits.
+/// For LSB packing, unused high bits in each storage word are ignored.
 /// Rows can be strided or banded. Pass YUV codes without color or range tags,
 /// and RGB codes without color tags or with the conventional sRGB color space.
 /// Apply orientation and rephase any off-grid chroma crop before calling.
@@ -218,7 +219,12 @@ fn legacy_planes<'a>(
     bitdepth: u8,
     planes: &[Plane<'a>],
 ) -> crate::Result<[PlaneView<'a>; 3]> {
-    let formats = crate::decode::plane_formats(data_type, u32::from(bitdepth), SampleType::U16)
+    if !(8..=16).contains(&bitdepth) {
+        return Err(Error::InvalidArgument("bitdepth must be 8..=16"));
+    }
+    // Legacy slices contain complete sample values. Keep all bits available
+    // for validation against the caller's separate bitdepth parameter.
+    let formats = crate::decode::plane_formats(data_type, 16, SampleType::U16)
         .ok_or(Error::InvalidArgument("frame type or bitdepth"))?;
     let [r, g, b] = planes else {
         return Err(Error::InvalidArgument("expected three planes"));
@@ -1013,17 +1019,21 @@ fn append_plane(target: &mut Vec<f32>, plane: &PlaneView<'_>, max: f32) -> crate
     target
         .try_reserve_exact((plane.width() * plane.height()) as usize)
         .map_err(|_| Error::LimitExceeded("memory"))?;
-    if plane.format().sample() == SampleType::U8 {
+    let format = plane.format();
+    if format.sample() == SampleType::U8 {
         target.extend(plane.rows().flatten().map(|&v| f32::from(v) / max));
     } else {
+        // Input validation allows only full-width and LSB layouts here.
+        let mask = format.packing().max_code(SampleType::U16, 0) as u16;
+        let check_range = mask > max as u16;
         for y in 0..plane.height() {
             let row = plane
                 .row_as::<u16>(y)
                 .map_err(|_| Error::InvalidArgument("plane samples"))?;
-            if row.iter().any(|&s| f32::from(s) > max) {
+            if check_range && row.iter().any(|&s| s > max as u16) {
                 return Err(Error::InvalidArgument("sample exceeds the bitdepth range"));
             }
-            target.extend(row.iter().map(|&s| f32::from(s) / max));
+            target.extend(row.iter().map(|&s| f32::from(s & mask) / max));
         }
     }
     Ok(())

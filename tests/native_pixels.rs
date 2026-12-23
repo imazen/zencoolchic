@@ -59,6 +59,7 @@ fn native_plane_views_keep_odd_420_geometry_and_code_values() {
 fn strided_native_yuv_encodes_like_tight_native_codes() {
     use zencoolchic::unstable::{
         Plane, TrainOptions, VideoOptions, encode_frame, encode_planar, encode_planar_video,
+        encode_video,
     };
     use zenpixels::{PlanarView, PlaneFormat, PlaneView, SampleStride, SignalRange};
 
@@ -147,16 +148,61 @@ fn strided_native_yuv_encodes_like_tight_native_codes() {
             Err(Error::InvalidArgument(_))
         ));
         if depth == 10 {
-            let video = encode_planar_video(
-                &[view],
-                &[0],
-                &[],
-                &opt,
-                &mut VideoOptions::default(),
-                &mut |_| {},
-            )
-            .unwrap();
-            assert_eq!(video.bitstream, expected.bitstream);
+            let high_y = padded_y.map(|value| value | 0xfc00);
+            let high_cb = padded_cb.map(|value| value | 0xfc00);
+            let high_cr = padded_cr.map(|value| value | 0xfc00);
+            let high_planes = [
+                make(&high_y, 2, 3, PlaneRole::Y).unwrap(),
+                make(&high_cb, 1, 2, PlaneRole::Cb).unwrap(),
+                make(&high_cr, 1, 2, PlaneRole::Cr).unwrap(),
+            ];
+            let high_view = PlanarView::new(2, 4, &high_planes).unwrap();
+            let padded = encode_planar(high_view.clone(), &opt, &mut |_| {}).unwrap();
+            assert_eq!(padded.bitstream, actual.bitstream);
+
+            let video = |frames: &[PlanarView<'_>], p_pos: &[u32]| {
+                encode_planar_video(
+                    frames,
+                    &[0],
+                    p_pos,
+                    &opt,
+                    &mut VideoOptions::default(),
+                    &mut |_| {},
+                )
+                .unwrap()
+                .bitstream
+            };
+            assert_eq!(video(core::slice::from_ref(&view), &[]), expected.bitstream);
+            let clean_frames = [view.clone(), view];
+            let high_frames = [high_view.clone(), high_view];
+            assert_eq!(video(&high_frames, &[1]), video(&clean_frames, &[1]));
+
+            let out_of_range = y.map(|value| value | 0xfc00);
+            let raw = [
+                Plane {
+                    samples: &out_of_range,
+                    ..tight[0]
+                },
+                tight[1],
+                tight[2],
+            ];
+            assert!(matches!(
+                encode_frame(FrameDataType::Yuv420, depth, &raw, &opt, &mut |_| {}),
+                Err(Error::InvalidArgument("sample exceeds the bitdepth range"))
+            ));
+            assert!(matches!(
+                encode_video(
+                    FrameDataType::Yuv420,
+                    depth,
+                    &[&raw],
+                    &[0],
+                    &[],
+                    &opt,
+                    &mut VideoOptions::default(),
+                    &mut |_| {},
+                ),
+                Err(Error::InvalidArgument("sample exceeds the bitdepth range"))
+            ));
         }
     }
 }
