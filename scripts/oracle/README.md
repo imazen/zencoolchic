@@ -1,7 +1,7 @@
 # Oracle maintenance
 
 Normal tests use the frozen [upstream references](../../tests/fixtures/upstream/README.md):
-`just oracle-all` or `cargo test --release --features oracle,zencodec`. They need no
+`just oracle-all` or `cargo test --release --features oracle`. They need no
 Python, zstd executable, network fetch or shared data store at test runtime.
 
 This directory is for extending or regenerating the differential oracle. Keep the

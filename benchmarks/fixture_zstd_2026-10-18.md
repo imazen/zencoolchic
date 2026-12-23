@@ -69,7 +69,7 @@ the expected length as its output cap, reverses any byte packing and verifies
 length and SHA-256 before interpreting the reference values. Missing cases,
 corrupt files or hash mismatches fail the tests.
 
-This runs during `cargo test --release --features oracle,zencodec`; `oracle`
+This runs during `cargo test --release --features oracle`; `oracle`
 already enables `encoder`. The decoder belongs in the test dependency graph.
 There is no build script, external decompression command, extraction directory,
 Python environment, reference regeneration, network fetch or NAS dependency at

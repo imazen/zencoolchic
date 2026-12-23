@@ -64,7 +64,7 @@ and planar RGB or YUV through `unstable::encode_planar`. Planar input supports
 For PQ or HLG, use `unstable::encode_planar_with_info` to return an external zenpixels `FrameInfo`.
 Retain that declaration beside the stream to recover its color and HDR metadata.
 
-Optional `zencodec` support provides RGB probing/decoding and, with `encoder`, a public
+The `zencodec` bridge provides RGB probing and decoding in every build. The `encoder` feature adds a public
 trainer-backed encoder configuration. See [the trait API](docs/ENCODER.md#zencodec-api)
 for cancellation, limits and the uncalibrated quality dial.
 

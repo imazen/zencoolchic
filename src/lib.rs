@@ -20,7 +20,6 @@ mod oracle_fixtures;
 
 mod arm;
 mod bitio;
-#[cfg(feature = "zencodec")]
 pub mod codec;
 mod decode;
 mod error;

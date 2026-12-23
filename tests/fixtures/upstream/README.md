@@ -7,7 +7,7 @@ total 7,000,148 bytes. No Python
 environment, external executable, download or shared storage is needed to run:
 
 ```sh
-cargo test --release --features oracle,zencodec
+cargo test --release --features oracle
 # or: just oracle-all
 ```
 

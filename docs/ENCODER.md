@@ -180,7 +180,7 @@ format. HDR metadata and provenance travel with the resulting pixel views.
 
 ## zencodec API
 
-With `zencodec,encoder`, use the public `codec::CoolChicEncoderConfig` rather than the
+With the `encoder` feature, use the public `codec::CoolChicEncoderConfig` rather than the
 experimental raw-buffer entry point. It wraps the same trainer and writer, accepts strided
 `zenpixels::PixelView` RGB8 sRGB input, and implements the usual config → job → encoder flow:
 

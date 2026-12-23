@@ -829,12 +829,10 @@ impl DecodedFrame {
 
     /// The reconstruction at its stored resolution — the same samples upstream
     /// evaluates PSNR on (for 4:2:0, luma plus half-resolution chroma).
-    #[cfg_attr(not(feature = "encoder"), allow(dead_code))]
     pub(crate) fn stored_planes(&self) -> &[Vec<f32>] {
         &self.planes
     }
 
-    #[cfg(feature = "zencodec")]
     pub(crate) fn rgb_geometry(&self) -> Result<(u32, u32, u32)> {
         if self.data_type != FrameDataType::Rgb {
             return Err(Error::Unsupported(
@@ -1205,7 +1203,6 @@ pub fn decode_video(
         .collect()
 }
 
-#[cfg(feature = "zencodec")]
 pub(crate) fn decode_still(
     data: &[u8],
     limits: &Limits,
@@ -1310,13 +1307,11 @@ impl<D: AsRef<[u8]>> VideoDecoder<D> {
     }
 
     /// Total declared frames.
-    #[cfg(feature = "zencodec")]
     pub(crate) fn n_frames(&self) -> usize {
         self.frames.len()
     }
 
     /// The decoded frame at a display index, once its coding pass has run.
-    #[cfg(feature = "zencodec")]
     pub(crate) fn frame(&self, display: usize) -> Option<&DecodedFrame> {
         self.frames.get(display).and_then(|f| f.as_ref())
     }
@@ -1400,7 +1395,6 @@ impl<D: AsRef<[u8]>> VideoDecoder<D> {
 
     /// Decodes coding-order frames until the frame at display index `display`
     /// is available; `false` when the stream ends with it uncoded.
-    #[cfg(feature = "zencodec")]
     pub(crate) fn pull_display(
         &mut self,
         display: usize,
@@ -1443,7 +1437,6 @@ impl<D: AsRef<[u8]>> VideoDecoder<D> {
 /// pair and adds reference/compositing buffers. Transients are padded, so the
 /// estimate over-counts the true peak: a passing decode is known to fit, while
 /// a rejected one may merely have been near its budget — the safe direction.
-#[cfg(feature = "zencodec")]
 pub(crate) fn estimate_decode_bytes(
     h: &CoolChicHeader,
     inter: bool,
@@ -1512,7 +1505,7 @@ pub(crate) fn estimate_decode_bytes(
 /// working copies RDOQ keeps, and the decoded reference frames an inter
 /// encode retains. Like [`estimate_decode_bytes`] it pads transients upward,
 /// so a passing encode is known to fit.
-#[cfg(all(feature = "zencodec", feature = "encoder"))]
+#[cfg(feature = "encoder")]
 pub(crate) fn estimate_encode_bytes(
     h: &CoolChicHeader,
     inter: bool,
@@ -1677,6 +1670,35 @@ mod stream_variants {
         let (_vh, r) = VideoHeader::parse(EVENK).unwrap();
         let (_fh, r) = FrameHeader::parse(r).unwrap();
         CoolChicHeader::parse(r).unwrap().0
+    }
+
+    #[test]
+    fn zencodec_decodes_in_the_minimal_build() {
+        use zencodec::decode::{Decode, DecodeJob, DecoderConfig};
+
+        let output = crate::codec::CoolChicDecoderConfig
+            .job()
+            .decoder(Cow::Borrowed(EVENK), &[])
+            .unwrap()
+            .decode()
+            .unwrap();
+        let (width, height) = (output.width(), output.height());
+        assert_eq!((width, height), (64, 64));
+        let pixels = output.pixels();
+        let native = decode(EVENK, &Limits::default(), None).unwrap();
+        for (c, plane) in native.planes().iter().enumerate() {
+            for y in 0..height {
+                assert!(
+                    pixels
+                        .row(y)
+                        .iter()
+                        .copied()
+                        .skip(c)
+                        .step_by(3)
+                        .eq(plane.row(y).iter().copied())
+                );
+            }
+        }
     }
 
     #[test]
