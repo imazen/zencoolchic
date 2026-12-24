@@ -1,7 +1,9 @@
 //! Validate out-of-band declarations against the samples carried by Cool-chic.
 
 use crate::{Error, FrameDataType, Result};
-use zenpixels::{AlphaMode, ChromaSiting, ColorSpace, FrameInfo, MatrixCoefficients};
+use zenpixels::{
+    AlphaMode, ChromaSiting, ColorSpace, FrameInfo, MatrixCoefficients, PlanarInfo, SampleType,
+};
 
 pub(crate) fn check_frame_info(info: &FrameInfo<'_>, width: u32, height: u32) -> Result<()> {
     if (info.width, info.height) != (width, height) || !info.orientation.is_identity() {
@@ -53,4 +55,29 @@ pub(crate) fn check_planar_info(
         }
     }
     Ok(())
+}
+
+pub(crate) fn planar_declaration<'a>(
+    info: &'a FrameInfo<'_>,
+    width: u32,
+    height: u32,
+    data_type: FrameDataType,
+    bitdepth: u32,
+) -> Result<&'a PlanarInfo<'a>> {
+    check_frame_info(info, width, height)?;
+    let declaration = info.planar_info().ok_or(Error::InvalidArgument(
+        "expected an external planar declaration",
+    ))?;
+    check_planar_info(declaration, data_type, bitdepth)?;
+    // Eight significant bits can use U8 or right-aligned U16. Older
+    // declarations made for Picture used U16 even for eight-bit streams.
+    if ![SampleType::U8, SampleType::U16].into_iter().any(|sample| {
+        crate::decode::plane_formats(data_type, bitdepth, sample)
+            .is_some_and(|formats| formats == declaration.planes.as_ref())
+    }) {
+        return Err(Error::InvalidArgument(
+            "external plane formats differ from decoded planes",
+        ));
+    }
+    Ok(declaration)
 }

@@ -50,6 +50,47 @@ fn native_codes(pic: &zencoolchic::Picture) -> Vec<u16> {
     codes
 }
 
+fn check_owned(owned: &zenpixels::PlanarBuf, pic: &zencoolchic::Picture) {
+    use zenpixels::{BitPacking, SampleType};
+
+    assert_eq!((owned.width(), owned.height()), (pic.width, pic.height));
+    assert_eq!(owned.planes().len(), pic.planes.len());
+    assert!(owned.color().is_none());
+    for (index, plane) in owned.planes().iter().enumerate() {
+        let legacy = pic.plane(index).unwrap();
+        assert_eq!(
+            (plane.width(), plane.height()),
+            (legacy.width(), legacy.height())
+        );
+        assert_eq!(plane.format().role(), legacy.format().role());
+        assert_eq!(
+            plane.format().subsampling_divisors(),
+            legacy.format().subsampling_divisors()
+        );
+        if pic.bitdepth == 8 {
+            assert_eq!(plane.format().sample(), SampleType::U8);
+            assert_eq!(plane.format().packing(), BitPacking::Full);
+            for y in 0..plane.height() {
+                assert!(
+                    plane.row(y).iter().copied().map(u16::from).eq(legacy
+                        .row_as::<u16>(y)
+                        .unwrap()
+                        .iter()
+                        .copied())
+                );
+            }
+        } else {
+            assert_eq!(plane.format(), legacy.format());
+            for y in 0..plane.height() {
+                assert_eq!(
+                    plane.row_as::<u16>(y).unwrap(),
+                    legacy.row_as::<u16>(y).unwrap()
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn matches_upstream_decoder() {
     for name in oracle_fixtures::cases("decoder") {
@@ -59,6 +100,8 @@ fn matches_upstream_decoder() {
         let (pic, det) =
             zencoolchic::decode_with_details(&data, &zencoolchic::Limits::default()).unwrap();
 
+        let owned = zencoolchic::decode_planar(&data, &Default::default(), None).unwrap();
+        check_owned(&owned, &pic);
         let want_lat = read_i64(&with("latents.i64"));
         let got_lat: Vec<i64> = det.grids.iter().flat_map(|g| g.2.iter().copied()).collect();
         assert_eq!(got_lat.len(), want_lat.len(), "{name}: latent count");
@@ -160,6 +203,11 @@ fn matches_upstream_video_decoder() {
         };
         let pics = zencoolchic::decode_video(&data, &limits).unwrap();
         assert_eq!(pics.len(), n_frames, "{name}: frame count");
+        let owned = zencoolchic::decode_video_planar(&data, &limits, None).unwrap();
+        assert_eq!(owned.len(), n_frames);
+        for (frame, pic) in owned.iter().zip(&pics) {
+            check_owned(frame, pic);
+        }
         for (i, pic) in pics.iter().enumerate() {
             let want_px = read_u16(&oracle_fixtures::read(
                 "video",

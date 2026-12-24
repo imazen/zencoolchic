@@ -234,6 +234,69 @@ fn packed_and_planar_rgb_read_only_the_active_rows() {
         plane(&[255, 155, 0, 155, 127], PlaneRole::G),
     ];
     let frame = PlanarView::new(1, 3, &planes).unwrap();
-    let actual = encode_planar(frame, &opt, &mut |_| {}).unwrap();
+    let (actual, mut info) = zencoolchic::unstable::encode_planar_with_info(
+        frame.with_color(zenpixels::ColorSpace::SRGB),
+        &opt,
+        &mut |_| {},
+    )
+    .unwrap();
     assert_eq!(actual.bitstream, expected.bitstream);
+    assert!(
+        info.planar_info()
+            .unwrap()
+            .planes
+            .iter()
+            .all(|p| p.sample() == SampleType::U8)
+    );
+    let limits = zencoolchic::Limits::default();
+    let owned = zencoolchic::decode_planar(&actual.bitstream, &limits, Some(&info)).unwrap();
+    let legacy = zencoolchic::decode(&actual.bitstream, &limits).unwrap();
+    let compatible = legacy.as_planar_view_with_info(&info).unwrap();
+    assert_eq!(owned.color(), Some(&zenpixels::ColorSpace::SRGB));
+    assert_eq!(
+        encode_planar(owned.as_view(), &opt, &mut |_| {})
+            .unwrap()
+            .bitstream,
+        encode_planar(compatible, &opt, &mut |_| {})
+            .unwrap()
+            .bitstream
+    );
+
+    // Declarations returned by older callers used eight code bits in U16.
+    let zenpixels::SignalInfo::Planar(planar) = &mut info.signal else {
+        unreachable!()
+    };
+    planar.planes = vec![
+        legacy.plane(0).unwrap().format(),
+        legacy.plane(1).unwrap().format(),
+        legacy.plane(2).unwrap().format(),
+    ]
+    .into();
+    let compat_owned = zencoolchic::decode_planar(&actual.bitstream, &limits, Some(&info)).unwrap();
+    assert_eq!(compat_owned.planes()[0].format().sample(), SampleType::U8);
+}
+
+#[cfg(feature = "encoder")]
+#[test]
+fn typed_inter_video_rejects_different_reference_dimensions() {
+    use zencoolchic::unstable::{TrainOptions, VideoOptions, encode_planar_video};
+    use zenpixels::{PlanarBuf, PlaneFormat, RowAlign};
+
+    let formats = [PlaneRole::R, PlaneRole::G, PlaneRole::B]
+        .map(|role| PlaneFormat::new(role, SampleType::U8));
+    let reference = PlanarBuf::new_zeroed(2, 4, &formats, RowAlign::Tight).unwrap();
+    let predicted = PlanarBuf::new_zeroed(4, 2, &formats, RowAlign::Tight).unwrap();
+    assert!(matches!(
+        encode_planar_video(
+            &[reference.as_view(), predicted.as_view()],
+            &[0],
+            &[1],
+            &TrainOptions::default(),
+            &mut VideoOptions::default(),
+            &mut |_| {},
+        ),
+        Err(Error::InvalidArgument(
+            "inter frame dimensions differ from a reference"
+        ))
+    ));
 }

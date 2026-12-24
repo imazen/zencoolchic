@@ -26,15 +26,15 @@ and tests.
 
 ```rust
 let data = std::fs::read("kodim14.cool")?;
-let picture = zencoolchic::decode(&data, &zencoolchic::Limits::default())?;
-let native = picture.as_planar_view()?;
-let first_row = native.planes()[0].row_as::<u16>(0)?;
+let pixels = zencoolchic::decode_planar(&data, &zencoolchic::Limits::default(), None)?;
+let planes = pixels.as_view();
 ```
 
-The planar view borrows the original sample codes and describes their component
-roles, precision and subsampling. For odd-sized 4:2:0, use `picture.plane(index)`
-to access each stored component at its floor-sized geometry. `picture.to_rgb8()`
-returns interleaved bytes for 8-bit RGB streams.
+`decode_planar` and `decode_video_planar` return owned zenpixels `PlanarBuf` values.
+They store eight-bit codes in U8 and higher-depth codes in right-aligned U16.
+Pass `as_view()` directly to the planar encoder. For odd-sized 4:2:0, use
+`decode` or `decode_video` and `Picture::plane` to access the actual floor-sized
+chroma. `Picture::to_rgb8` provides interleaved bytes for eight-bit RGB streams.
 
 `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`.
 

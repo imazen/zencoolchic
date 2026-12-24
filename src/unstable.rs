@@ -6,8 +6,8 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use zenpixels::{
-    ChromaSiting, ColorSpace, FrameInfo, PixelFormat, PixelView, PlanarInfo, PlanarView, PlaneView,
-    SampleType, SignalInfo,
+    ChromaSiting, ColorSpace, FrameInfo, PixelFormat, PixelView, PlanarBuf, PlanarInfo, PlanarView,
+    PlaneView, RowAlign, SampleType, SignalInfo,
 };
 
 use crate::train::config::{self, Arch};
@@ -347,8 +347,10 @@ fn external_planar_info(
     data_type: FrameDataType,
     bitdepth: u8,
 ) -> crate::Result<FrameInfo<'static>> {
-    let formats = crate::decode::plane_formats(data_type, u32::from(bitdepth), SampleType::U16)
-        .ok_or(Error::InvalidArgument("planar sample precision"))?;
+    let depth = u32::from(bitdepth);
+    let formats =
+        crate::decode::plane_formats(data_type, depth, crate::decode::native_sample_type(depth))
+            .ok_or(Error::InvalidArgument("planar sample precision"))?;
     let planar = PlanarInfo::new(Cow::Owned(formats.to_vec()))
         .with_crop_origin(frame.crop_origin())
         .with_chroma_siting(frame.chroma_siting())
@@ -364,23 +366,40 @@ fn external_planar_info(
     )
 }
 
-pub(crate) fn rgb_planes(pixels: &PixelView<'_>) -> crate::Result<[Vec<u16>; 3]> {
+pub(crate) fn rgb8_planar(pixels: &PixelView<'_>) -> crate::Result<PlanarBuf> {
     let (w, h) = (pixels.width(), pixels.height());
     validate_dimensions(w, h)?;
-    let mut planes = [Vec::new(), Vec::new(), Vec::new()];
-    for plane in &mut planes {
-        plane
-            .try_reserve_exact((w * h) as usize)
-            .map_err(|_| Error::LimitExceeded("memory"))?;
-    }
-    for row in pixels.rows() {
-        for rgb in row.as_chunks::<3>().0 {
-            for (plane, &v) in planes.iter_mut().zip(rgb) {
-                plane.push(u16::from(v));
-            }
+    let formats = crate::decode::plane_formats(FrameDataType::Rgb, 8, SampleType::U8)
+        .ok_or(Error::InvalidArgument("RGB plane formats"))?;
+    let mut planar = PlanarBuf::new_zeroed(w, h, &formats, RowAlign::Tight).map_err(|error| {
+        match error.error() {
+            zenpixels::BufferError::AllocationFailed => Error::LimitExceeded("memory"),
+            _ => Error::InvalidArgument("RGB plane geometry"),
+        }
+    })?;
+    let [red, green, blue] = planar.planes_mut() else {
+        return Err(Error::InvalidArgument("RGB plane count"));
+    };
+    for (y, row) in pixels.rows().enumerate() {
+        let y = y as u32;
+        let channels = red
+            .row_mut(y)
+            .iter_mut()
+            .zip(green.row_mut(y))
+            .zip(blue.row_mut(y));
+        for (((r, g), b), &[sr, sg, sb]) in channels.zip(row.as_chunks::<3>().0) {
+            *r = sr;
+            *g = sg;
+            *b = sb;
         }
     }
-    Ok(planes)
+    Ok(planar)
+}
+
+// Active color belongs to the pixel format. Origin describes an earlier
+// container and does not change the interpretation of these samples.
+pub(crate) fn is_srgb8(pixels: &PixelView<'_>) -> bool {
+    *pixels.format() == PixelFormat::RGB8_SRGB && pixels.hdr_ref().is_none()
 }
 
 pub(crate) fn encode_pixels_with_stop(
@@ -389,24 +408,13 @@ pub(crate) fn encode_pixels_with_stop(
     log: &mut dyn FnMut(String),
     stop: &dyn enough::Stop,
 ) -> crate::Result<EncodeReport> {
-    if *pixels.format() != PixelFormat::RGB8_SRGB
-        || !pixels.orientation().is_identity()
-        || pixels.hdr_ref().is_some()
-        || pixels.origin().is_some_and(|origin| {
-            origin.icc().is_some() || origin.cicp().is_some_and(|c| c != zenpixels::Cicp::SRGB)
-        })
-    {
+    if !is_srgb8(&pixels) || !pixels.orientation().is_identity() {
         return Err(Error::InvalidArgument("expected oriented sRGB8 pixels"));
     }
     stop.check()?;
-    let bufs = rgb_planes(&pixels)?;
-    let planes = core::array::from_fn::<_, 3, _>(|i| Plane {
-        width: pixels.width(),
-        height: pixels.height(),
-        samples: &bufs[i],
-    });
-    let planes = legacy_planes(FrameDataType::Rgb, 8, &planes)?;
-    encode_planar_with_stop(FrameDataType::Rgb, 8, planes, opt, log, stop)
+    let buf = rgb8_planar(&pixels)?;
+    let (data_type, depth, planes) = planar_samples(&buf.as_view())?;
+    encode_planar_with_stop(data_type, depth, planes, opt, log, stop)
 }
 
 fn encode_planar_with_stop(
@@ -584,10 +592,17 @@ pub fn encode_video(
     vopt: &mut VideoOptions<'_>,
     log: &mut dyn FnMut(String),
 ) -> crate::Result<VideoReport> {
-    encode_video_with_stop(
+    if frames.len() > crate::header::MAX_VIDEO_FRAMES {
+        return Err(Error::LimitExceeded("frames"));
+    }
+    let frames = frames
+        .iter()
+        .map(|planes| legacy_planes(frame_data_type, bitdepth, planes))
+        .collect::<crate::Result<Vec<_>>>()?;
+    encode_video_planes(
         frame_data_type,
         bitdepth,
-        frames,
+        &frames,
         intra_pos,
         p_pos,
         opt,
@@ -608,6 +623,29 @@ pub fn encode_planar_video(
     vopt: &mut VideoOptions<'_>,
     log: &mut dyn FnMut(String),
 ) -> crate::Result<VideoReport> {
+    encode_planar_video_with_stop(
+        frames,
+        intra_pos,
+        p_pos,
+        opt,
+        vopt,
+        log,
+        &enough::Unstoppable,
+    )
+}
+
+pub(crate) fn encode_planar_video_with_stop(
+    frames: &[PlanarView<'_>],
+    intra_pos: &[u32],
+    p_pos: &[u32],
+    opt: &TrainOptions,
+    vopt: &mut VideoOptions<'_>,
+    log: &mut dyn FnMut(String),
+    stop: &dyn enough::Stop,
+) -> crate::Result<VideoReport> {
+    if frames.len() > crate::header::MAX_VIDEO_FRAMES {
+        return Err(Error::LimitExceeded("frames"));
+    }
     let (data_type, bitdepth, _) = planar_input(
         frames
             .first()
@@ -626,15 +664,7 @@ pub fn encode_planar_video(
         })
         .collect::<crate::Result<Vec<_>>>()?;
     encode_video_planes(
-        data_type,
-        bitdepth,
-        &planes,
-        intra_pos,
-        p_pos,
-        opt,
-        vopt,
-        log,
-        &enough::Unstoppable,
+        data_type, bitdepth, &planes, intra_pos, p_pos, opt, vopt, log, stop,
     )
 }
 
@@ -648,6 +678,9 @@ pub fn encode_planar_video_with_info(
     vopt: &mut VideoOptions<'_>,
     log: &mut dyn FnMut(String),
 ) -> crate::Result<(VideoReport, Vec<FrameInfo<'static>>)> {
+    if frames.len() > crate::header::MAX_VIDEO_FRAMES {
+        return Err(Error::LimitExceeded("frames"));
+    }
     let (data_type, bitdepth, _) = planar_samples(
         frames
             .first()
@@ -685,37 +718,6 @@ pub fn encode_planar_video_with_info(
     Ok((report, infos))
 }
 
-/// [`encode_video`] with cooperative cancellation checked between training
-/// phases and frames.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_video_with_stop(
-    frame_data_type: crate::FrameDataType,
-    bitdepth: u8,
-    frames: &[&[Plane<'_>]],
-    intra_pos: &[u32],
-    p_pos: &[u32],
-    opt: &TrainOptions,
-    vopt: &mut VideoOptions<'_>,
-    log: &mut dyn FnMut(String),
-    stop: &dyn enough::Stop,
-) -> crate::Result<VideoReport> {
-    let frames = frames
-        .iter()
-        .map(|planes| legacy_planes(frame_data_type, bitdepth, planes))
-        .collect::<crate::Result<Vec<_>>>()?;
-    encode_video_planes(
-        frame_data_type,
-        bitdepth,
-        &frames,
-        intra_pos,
-        p_pos,
-        opt,
-        vopt,
-        log,
-        stop,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn encode_video_planes(
     frame_data_type: FrameDataType,
@@ -734,6 +736,22 @@ fn encode_video_planes(
         p_pos: p_pos.into(),
     };
     let structure = vh.coding_structure()?;
+    // Motion search and reconstruction operate on the reference's pixel grid.
+    let size = |index: u32| {
+        let luma = &frames[index as usize][0];
+        (luma.width(), luma.height())
+    };
+    for frame in &structure {
+        if frame
+            .index_references
+            .iter()
+            .any(|&index| size(index) != size(frame.display_order))
+        {
+            return Err(Error::InvalidArgument(
+                "inter frame dimensions differ from a reference",
+            ));
+        }
+    }
     if opt.tune == Tune::Wasserstein && frame_data_type == crate::FrameDataType::Yuv420 {
         return Err(crate::Error::InvalidArgument(
             "tune=wasserstein does not support yuv420 frame data",
@@ -1283,16 +1301,9 @@ pub fn train_rgb8(
     opt: &TrainOptions,
     log: &mut dyn FnMut(String),
 ) -> crate::Result<TrainReport> {
-    let bufs = rgb_planes(&rgb_view(rgb, width, height)?)?;
-    let planes: Vec<Plane> = bufs
-        .iter()
-        .map(|b| Plane {
-            width,
-            height,
-            samples: b,
-        })
-        .collect();
-    train_frame(crate::FrameDataType::Rgb, 8, &planes, opt, log)
+    let buf = rgb8_planar(&rgb_view(rgb, width, height)?)?;
+    let (data_type, depth, planes) = planar_samples(&buf.as_view())?;
+    train_planar(data_type, depth, &planes, opt, log)
 }
 
 /// Trains a Cool-chic on a planar frame (same layout rules as [`encode_frame`]).
@@ -1303,12 +1314,24 @@ pub fn train_frame(
     opt: &TrainOptions,
     log: &mut dyn FnMut(String),
 ) -> crate::Result<TrainReport> {
-    let (_hdr, shape, template, target, wass, dist, gain, n_pix, out_init) = setup(
+    train_planar(
         frame_data_type,
         bitdepth,
         &legacy_planes(frame_data_type, bitdepth, planes)?,
         opt,
-    )?;
+        log,
+    )
+}
+
+fn train_planar(
+    frame_data_type: FrameDataType,
+    bitdepth: u8,
+    planes: &[PlaneView<'_>; 3],
+    opt: &TrainOptions,
+    log: &mut dyn FnMut(String),
+) -> crate::Result<TrainReport> {
+    let (_hdr, shape, template, target, wass, dist, gain, n_pix, out_init) =
+        setup(frame_data_type, bitdepth, planes, opt)?;
     let pb = Problem {
         shape: &shape,
         target: &target,
@@ -1343,21 +1366,10 @@ pub fn bench_train_steps(
         arch,
         ..Default::default()
     };
-    let bufs = rgb_planes(&rgb_view(rgb, width, height)?)?;
-    let planes: Vec<Plane> = bufs
-        .iter()
-        .map(|b| Plane {
-            width,
-            height,
-            samples: b,
-        })
-        .collect();
-    let (_hdr, shape, template, target, wass, dist, gain, _n_pix, out_init) = setup(
-        FrameDataType::Rgb,
-        8,
-        &legacy_planes(FrameDataType::Rgb, 8, &planes)?,
-        &opt,
-    )?;
+    let buf = rgb8_planar(&rgb_view(rgb, width, height)?)?;
+    let (data_type, depth, planes) = planar_samples(&buf.as_view())?;
+    let (_hdr, shape, template, target, wass, dist, gain, _n_pix, out_init) =
+        setup(data_type, depth, &planes, &opt)?;
     let pb = Problem {
         shape: &shape,
         target: &target,

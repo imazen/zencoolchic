@@ -1016,3 +1016,87 @@ fn hdr_rgb_bridge_keeps_codes_and_external_color_separate_from_probe() {
         );
     }
 }
+
+#[test]
+fn owned_planar_decode_keeps_real_odd_chroma_geometry() {
+    let bytes = fixture_at(FrameDataType::Yuv420, 8, 3, 5);
+    let limits = crate::Limits::default();
+    let pic = crate::decode(&bytes, &limits).unwrap();
+    assert_eq!(pic.plane_dims, [(5, 3), (2, 1), (2, 1)]);
+    assert_eq!(pic.plane(1).unwrap().row_as::<u16>(0).unwrap(), [85, 85]);
+    assert_eq!(pic.plane(2).unwrap().row_as::<u16>(0).unwrap(), [184, 184]);
+    assert!(matches!(
+        crate::decode_planar(&bytes, &limits, None),
+        Err(Error::Unsupported("odd-sized 4:2:0 planar output"))
+    ));
+    assert!(matches!(
+        crate::decode_video_planar(&bytes, &limits, None),
+        Err(Error::Unsupported("odd-sized 4:2:0 planar output"))
+    ));
+}
+
+#[test]
+fn rgb8_encode_uses_active_color_and_animation_honors_canvas() {
+    use zenpixels::{Cicp, ColorOrigin};
+
+    let bytes: Vec<u8> = (0..36).map(|p| (p * 7) as u8).collect();
+    let view = PixelView::from_bytes(&bytes, 4, 3, PixelFormat::RGB8_SRGB).unwrap();
+    let origin = ColorOrigin::from_cicp(Cicp::new(9, 16, 0, true));
+    let active_sdr = view.clone().with_origin(&origin);
+    let encode = |pixels| {
+        fast_config()
+            .job()
+            .encoder()
+            .unwrap()
+            .encode(pixels)
+            .unwrap()
+    };
+    assert_eq!(
+        encode(view.clone()).data(),
+        encode(active_sdr.clone()).data()
+    );
+
+    assert!(
+        fast_config()
+            .job()
+            .with_loop_count(Some(1))
+            .animation_frame_encoder()
+            .is_err()
+    );
+    let mut wrong = fast_config()
+        .job()
+        .with_loop_count(Some(0))
+        .with_canvas_size(3, 4)
+        .animation_frame_encoder()
+        .unwrap();
+    let duration = FrameDuration::from_millis(40);
+    assert!(wrong.push_frame(view.clone(), duration, None).is_err());
+    let video = |pixels| {
+        let mut encoder = fast_config()
+            .job()
+            .with_canvas_size(4, 3)
+            .animation_frame_encoder()
+            .unwrap();
+        assert_eq!(
+            encoder.push_frame(pixels, duration, None).unwrap(),
+            FrameDuration::from_millis(0)
+        );
+        encoder.finish(None).unwrap()
+    };
+    assert_eq!(video(view).data(), video(active_sdr).data());
+}
+
+#[test]
+fn animation_rejects_a_frame_count_the_header_cannot_store() {
+    let pixels = PixelView::from_bytes(&[1, 2, 3], 1, 1, PixelFormat::RGB8_SRGB).unwrap();
+    let mut encoder = fast_config().job().animation_frame_encoder().unwrap();
+    let duration = FrameDuration::from_millis(0);
+    for _ in 0..4095 {
+        encoder.push_frame(pixels.clone(), duration, None).unwrap();
+    }
+    let err = encoder.push_frame(pixels, duration, None).unwrap_err();
+    assert_eq!(
+        category(err),
+        ResourceError::Limits(LimitKind::Frames).into()
+    );
+}

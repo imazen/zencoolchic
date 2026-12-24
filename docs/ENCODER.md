@@ -157,11 +157,11 @@ same lossy reconstruction as untagged inputs.
 
 ```rust,no_run
 # fn round_trip(frame: zenpixels::PlanarView<'_>) -> zencoolchic::Result<()> {
-use zencoolchic::{Limits, decode, unstable::encode_planar_with_info};
+use zencoolchic::{Limits, decode_planar, unstable::encode_planar_with_info};
 
 let (encoded, external) = encode_planar_with_info(frame, &Default::default(), &mut |_| {})?;
-let decoded = decode(&encoded.bitstream, &Limits::default())?;
-let pixels = decoded.as_planar_view_with_info(&external)?;
+let decoded = decode_planar(&encoded.bitstream, &Limits::default(), Some(&external))?;
+let pixels = decoded.as_view();
 # let _ = pixels;
 # Ok(())
 # }
@@ -169,9 +169,12 @@ let pixels = decoded.as_planar_view_with_info(&external)?;
 
 Retain the `FrameInfo` fields with the bitstream and pass them back on decode.
 `encode_planar_video_with_info` returns one declaration per frame in display
-order. `as_planar_view_with_info` checks dimensions, layout and precision before
-attaching the declaration. It ignores claims about sample content because the
-codec is lossy. `as_planar_view` gives the original untagged view. Odd 4:2:0
+order. Pass the declarations to `decode_planar` or `decode_video_planar` to
+attach them to owned zenpixels frames, or to `Picture::as_planar_view_with_info`
+for compatibility. These APIs check dimensions, channel roles and sample
+precision. Both U8 and right-aligned U16 can declare eight significant bits.
+They ignore claims about sample content because the codec is lossy.
+A native decode without a declaration leaves color unspecified. Odd 4:2:0
 frames retain their individual floor-sized chroma planes through `Picture::plane`.
 
 For packed RGB decoding through zencodec, provide an external packed `FrameInfo`
@@ -221,6 +224,12 @@ before training. Use the native planar encoder for HDR input. The bridge
 decoder keeps the conventional sRGB output for RGB8. At 9–16 bits it defaults
 to an untagged format with the original right-aligned sample codes. Use the
 native decoder for YUV.
+
+Animation input honors an explicit canvas size and accepts at most 4,095
+frames. The stream leaves playback timing and loop count to the application.
+The adapter rejects finite loop counts and exact-timing requests. It accepts
+the trait's zero loop-count setting for compatibility. A best-effort frame
+push reports a zero duration.
 
 `just codec-encode input.rgb width height output.cool` demonstrates the public trait API
 on packed raw RGB8 sRGB input at minimum effort. `just codec-test` exercises trait contracts,

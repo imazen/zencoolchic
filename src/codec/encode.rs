@@ -5,7 +5,6 @@ use zencodec::encode::{
     AnimationFrameEncoder, EncodeCapabilities, EncodeJob, EncodeOutput, Encoder, EncoderConfig,
     Fidelity, LossyTarget,
 };
-use zenpixels::Cicp;
 
 /// Upstream intra decoder architecture, ordered from most to least compute.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -164,6 +163,8 @@ impl EncoderConfig for CoolChicEncoderConfig {
             pulse: SharedPulse::default(),
             orientation: zencodec::Orientation::Identity,
             bake_requested: false,
+            canvas: None,
+            loop_count: None,
         }
     }
 }
@@ -175,6 +176,8 @@ pub struct CoolChicEncodeJob {
     pulse: SharedPulse,
     orientation: zencodec::Orientation,
     bake_requested: bool,
+    canvas: Option<(u32, u32)>,
+    loop_count: Option<u32>,
 }
 
 impl CoolChicEncodeJob {
@@ -191,12 +194,7 @@ impl CoolChicEncodeJob {
 }
 
 fn check_rgb8(pixels: &PixelView<'_>) -> Result<(), At<CodecError>> {
-    if *pixels.format() != PixelFormat::RGB8_SRGB
-        || pixels.hdr_ref().is_some()
-        || pixels.origin().is_some_and(|origin| {
-            origin.icc().is_some() || origin.cicp().is_some_and(|value| value != Cicp::SRGB)
-        })
-    {
+    if !crate::unstable::is_srgb8(pixels) {
         return Err(unsupported(UnsupportedOperation::PixelFormat));
     }
     Ok(())
@@ -288,13 +286,36 @@ impl EncodeJob for CoolChicEncodeJob {
     ) -> Result<Self::RowEnc, Self::Error> {
         Err(unsupported(UnsupportedOperation::RowLevelEncode))
     }
+    fn with_canvas_size(mut self, width: u32, height: u32) -> Self {
+        self.canvas = Some((width, height));
+        self
+    }
+    fn with_loop_count(mut self, count: Option<u32>) -> Self {
+        self.loop_count = count;
+        self
+    }
     fn animation_frame_encoder(self) -> Result<Self::AnimationFrameEnc, Self::Error> {
         self.config.validate()?;
         self.pulse.check().map_err(Error::from)?;
+        // zencodec callers also use zero for animations without a finite
+        // limit. Cool-chic has no field for a finite playback count.
+        if self.loop_count.is_some_and(|count| count != 0) {
+            return Err(Error::InvalidArgument(
+                "Cool-chic cannot store a finite animation loop count",
+            )
+            .into());
+        }
+        let dims = self.canvas;
+        if let Some((width, height)) = dims {
+            if !(1..=16383).contains(&width) || !(1..=16383).contains(&height) {
+                return Err(Error::InvalidArgument("dimensions must be 1..=16383").into());
+            }
+            self.limits.check_dimensions(width, height).map_err(limit)?;
+        }
         Ok(CoolChicAnimationEncoder {
             job: self,
             frames: Vec::new(),
-            dims: None,
+            dims,
             input_bytes: 0,
         })
     }
@@ -411,7 +432,7 @@ impl Stop for Or<'_> {
 /// per-frame durations are accepted and dropped.
 pub struct CoolChicAnimationEncoder {
     job: CoolChicEncodeJob,
-    frames: Vec<[Vec<u16>; 3]>,
+    frames: Vec<zenpixels::PlanarBuf>,
     dims: Option<(u32, u32)>,
     input_bytes: u64,
 }
@@ -446,6 +467,9 @@ impl AnimationFrameEncoder for CoolChicAnimationEncoder {
             _ => {}
         }
         let l = &self.job.limits;
+        if self.frames.len() >= crate::header::MAX_VIDEO_FRAMES {
+            return Err(Error::LimitExceeded("frames").into());
+        }
         l.check_dimensions(width, height).map_err(limit)?;
         l.check_frames(self.frames.len() as u32 + 1)
             .map_err(limit)?;
@@ -458,7 +482,10 @@ impl AnimationFrameEncoder for CoolChicAnimationEncoder {
         l.check_input_size(new_input_bytes).map_err(limit)?;
         let oriented = orient(&pixels, orientation)?;
         let pixels = oriented.as_ref().map_or(pixels, PixelBuf::as_view);
-        let frame = crate::unstable::rgb_planes(&pixels)?;
+        let frame = crate::unstable::rgb8_planar(&pixels)?;
+        self.frames
+            .try_reserve(1)
+            .map_err(|_| Error::LimitExceeded("memory"))?;
         self.frames.push(frame);
         self.dims = Some((width, height));
         self.input_bytes = new_input_bytes;
@@ -487,26 +514,15 @@ impl AnimationFrameEncoder for CoolChicAnimationEncoder {
         };
         let (w, h) = self.dims.unwrap_or((0, 0));
         check_encode_budget(&self.job.limits, self.job.config.options.arch, w, h, n)?;
-        let planes: Vec<Vec<crate::unstable::Plane>> = self
+        let views: Vec<_> = self
             .frames
             .iter()
-            .map(|f| {
-                f.iter()
-                    .map(|samples| crate::unstable::Plane {
-                        width: w,
-                        height: h,
-                        samples,
-                    })
-                    .collect()
-            })
+            .map(zenpixels::PlanarBuf::as_view)
             .collect();
-        let views: Vec<&[crate::unstable::Plane]> = planes.iter().map(|f| f.as_slice()).collect();
         // Upstream's default GOP: intra at 0, P at the last display index.
         let intra_pos = [0u32];
         let p_pos: &[u32] = if n > 1 { &[n - 1] } else { &[] };
-        let report = crate::unstable::encode_video_with_stop(
-            crate::FrameDataType::Rgb,
-            8,
+        let report = crate::unstable::encode_planar_video_with_stop(
             &views,
             &intra_pos,
             p_pos,
