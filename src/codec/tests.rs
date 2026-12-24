@@ -1291,6 +1291,18 @@ fn first_header(video: &[u8]) -> CoolChicHeader {
 }
 
 #[test]
+fn large_frame_budget_uses_wide_arithmetic() {
+    let mut header = first_header(&fixture(FrameDataType::Rgb, 8));
+    header.img_size = [16383, 16383];
+    let decode = crate::decode::estimate_decode_bytes(&header, false, 1, 3).unwrap();
+    let encode = crate::decode::estimate_encode_bytes(&header, false, 1, 3).unwrap();
+    // Pin the 64-bit estimates on both architectures. The intermediate
+    // synthesis buffer sizes alone can exceed a 32-bit word.
+    assert_eq!(decode, 113_014_199_017);
+    assert_eq!(encode, 302_740_152_545);
+}
+
+#[test]
 fn animation_total_pixels_sums_frames_in_coding_order() {
     let total = |max| ResourceLimits::none().with_max_total_pixels(max);
     let exceeded = Some(ResourceError::Limits(LimitKind::TotalPixels).into());

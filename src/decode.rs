@@ -1510,6 +1510,22 @@ impl<D: AsRef<[u8]>> VideoDecoder<D> {
     }
 }
 
+/// Largest set of synthesis activations, including padding and residual storage.
+fn synthesis_samples(shape: &Shapes, image: [u32; 2]) -> u64 {
+    let [height, width] = image.map(u64::from);
+    shape
+        .syn_layers
+        .iter()
+        .map(|&(input, output, kernel)| {
+            let p = ((kernel - 1) / 2) as u64;
+            input as u64 * (height + 2 * p + 4) * (width + 2 * p + 4)
+                + 2 * output as u64 * height * width
+        })
+        .max()
+        .unwrap_or(0)
+        + 3 * shape.syn_out as u64 * height * width
+}
+
 /// Upper-bound working-set estimate (bytes) for decoding a stream whose first
 /// Cool-chic payload is `h` — the zencodec bridge's pre-flight
 /// `max_memory_bytes` check. Every decoder allocation is enumerated: quantized
@@ -1529,8 +1545,8 @@ pub(crate) fn estimate_decode_bytes(
 ) -> Result<u64> {
     let a = arch(h)?;
     let s = shapes(h, &a)?;
-    let (ih, iw) = (h.img_size[0] as usize, h.img_size[1] as usize);
-    let px = ih as u64 * iw as u64;
+    let [height, width] = h.img_size.map(u64::from);
+    let px = height * width;
     // Quantized i64 + fixed-point + float parameters plus decode-order scratch.
     let params: u64 = plan(&s).tensors.iter().map(|t| t.2 as u64).sum();
     // Retained i64 latent grids; the largest per-grid padded ARM window plus
@@ -1541,8 +1557,9 @@ pub(crate) fn estimate_decode_bytes(
         .iter()
         .enumerate()
         .map(|(i, &(gh, gw))| {
-            let p = latent::PAD;
-            ((gh + 2 * p) * (gw + 2 * p) + 2 * gh * gw * (a.input_features_ifce[i].max(1))) as u64
+            let p = latent::PAD as u64;
+            let (gh, gw) = (gh as u64, gw as u64);
+            (gh + 2 * p) * (gw + 2 * p) + 2 * gh * gw * a.input_features_ifce[i].max(1) as u64
         })
         .max()
         .unwrap_or(0);
@@ -1556,18 +1573,7 @@ pub(crate) fn estimate_decode_bytes(
         .map(|(&(h, w), _)| (h * w) as u64)
         .sum();
     let syn_in = a.input_feature_synthesis as u64 * px;
-    // Largest synthesis layer: replicate-padded inputs + output planes + the
-    // retained residual/clone source, plus stabiliser and output transform.
-    let conv = s
-        .syn_layers
-        .iter()
-        .map(|&(ci, co, k)| {
-            let p = (k - 1) / 2;
-            (ci * (ih + 2 * p + 4) * (iw + 2 * p + 4) + 2 * co * ih * iw) as u64
-        })
-        .max()
-        .unwrap_or(0)
-        + 3 * s.syn_out as u64 * px;
+    let conv = synthesis_samples(&s, h.img_size);
     // One payload: network build, latent decode, synthesis, the raw float
     // output, the stored frame planes and the output packing workspace.
     let payload = 40 * params + 8 * (grids + ctx) + 4 * (nonhyper + 2 * syn_in + conv + 12 * px);
@@ -1630,17 +1636,7 @@ pub(crate) fn estimate_encode_bytes(
     // forward+backward activations (~3× the decode conv set), and the
     // quantized candidates RDOQ evaluates (another decode payload).
     let syn_in = a.input_feature_synthesis as u64 * px;
-    let conv = s
-        .syn_layers
-        .iter()
-        .map(|&(ci, co, k)| {
-            let p = (k - 1) / 2;
-            (ci * (h.img_size[0] as usize + 2 * p + 4) * (h.img_size[1] as usize + 2 * p + 4)
-                + 2 * co * h.img_size[0] as usize * h.img_size[1] as usize) as u64
-        })
-        .max()
-        .unwrap_or(0)
-        + 3 * s.syn_out as u64 * px;
+    let conv = synthesis_samples(&s, h.img_size);
     let trainer = 4 * 4 * params
         + 4 * soap_d2
         + 48 * d_max * d_max

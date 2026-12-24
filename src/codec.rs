@@ -562,14 +562,30 @@ impl CoolChicAnimationDecoder {
     /// Apply the caller's limits to the next frame in coding order before
     /// decoding its payload. Construction only sees the first frame.
     fn check_next_frame(&self) -> Result<(), At<CodecError>> {
+        let limits = &self.job.limits;
+        if limits.max_width.is_none()
+            && limits.max_height.is_none()
+            && limits.max_pixels.is_none()
+            && limits.max_total_pixels.is_none()
+            && limits.max_memory_bytes.is_none()
+        {
+            return Ok(());
+        }
         let Some((residue, motion)) = self.dec.next_headers()? else {
             return Ok(());
         };
         let [height, width] = residue.img_size;
         let pixels = u64::from(width) * u64::from(height);
-        let decoded: u64 = self.dec.decoded_pixels().sum();
-        let limits = &self.job.limits;
         limits.check_dimensions(width, height).map_err(limit)?;
+        if limits.max_total_pixels.is_none() && limits.max_memory_bytes.is_none() {
+            return Ok(());
+        }
+        let (decoded, largest) = self
+            .dec
+            .decoded_pixels()
+            .fold((0, 0), |(total, largest), count| {
+                (total + count, largest.max(count))
+            });
         limits.check_total_pixels(decoded + pixels).map_err(limit)?;
         if limits.max_memory_bytes.is_some() {
             // The estimate doubles one payload for the residue and motion pair,
@@ -584,7 +600,6 @@ impl CoolChicAnimationDecoder {
             }
             // Decoded frames keep three f32 planes. Any of them may still need
             // an output canvas after this frame.
-            let largest = self.dec.decoded_pixels().max().unwrap_or(0);
             limits
                 .check_memory(bytes + 12 * decoded + bpp * largest)
                 .map_err(limit)?;
