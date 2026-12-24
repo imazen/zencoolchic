@@ -26,15 +26,19 @@ and tests.
 
 ```rust
 let data = std::fs::read("kodim14.cool")?;
-let pixels = zencoolchic::decode_planar(&data, &zencoolchic::Limits::default(), None)?;
-let planes = pixels.as_view();
+let image = zencoolchic::decode(&data, &zencoolchic::Limits::default(), None)?;
+let first_plane = image.plane(0).expect("decoded luma or red");
 ```
 
-`decode_planar` and `decode_video_planar` return owned zenpixels `PlanarBuf` values.
-They store eight-bit codes in U8 and higher-depth codes in right-aligned U16.
-Pass `as_view()` directly to the planar encoder. For odd-sized 4:2:0, use
-`decode` or `decode_video` and `Picture::plane` to access the actual floor-sized
-chroma. `Picture::to_rgb8` provides interleaved bytes for eight-bit RGB streams.
+`decode`, `decode_video` and `decode_with_details` return a `DecodedImage` for
+each frame. It owns zenpixels planes with eight-bit codes in U8 and higher
+precisions in right-aligned U16. Use `as_planar()` to borrow a `PlanarBuf` and
+pass its view directly to the planar encoder. For odd 4:2:0, use `planes()`
+and `plane_dimensions(index)` to read the actual floor-sized chroma. Use
+`into_planes()` to take those buffers without copying. Supply an external
+zenpixels `FrameInfo` to attach color and HDR facts. Decoded frames expose
+these facts through their color accessors, including when the plane grid
+prevents a complete zenpixels frame declaration.
 
 `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`.
 
@@ -60,10 +64,10 @@ and planar RGB or YUV through `unstable::encode_planar`. Planar input supports
 `unstable::encode_planar_video` accepts display-order planar frames.
 [Encoder details](docs/ENCODER.md) covers the input layouts and training settings.
 
-For PQ or HLG, use the planar encoder with an external zenpixels `FrameInfo`.
+For PQ or HLG, use `unstable::encode_planar_with_info` to return an external zenpixels `FrameInfo`.
 Retain that declaration beside the stream to recover its color and HDR metadata.
 
-Optional `zencodec` support provides RGB probing/decoding and, with `encoder`, a public
+The `zencodec` bridge provides RGB probing and decoding in every build. The `encoder` feature adds a public
 trainer-backed encoder configuration. See [the trait API](docs/ENCODER.md#zencodec-api)
 for cancellation, limits and the uncalibrated quality dial.
 

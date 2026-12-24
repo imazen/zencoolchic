@@ -122,7 +122,7 @@ Reuse plan (user, 2026-10-17: reuse owned code, relicensed): zensim-train-core /
 | Inter training primitives: training-mode warp flow gradient, global-translation search, `flow` frame data type | `component/intercoding/{warp,globalmotion}.py`, `component/frame.py` (`flow` skips the output clamp), `video.py::guided_motion_pretraining` | done; `src/warp.rs`, `src/train/{eval,ops}.rs` | `vec` warp case: `d(warp)/d(flow)` ≤ 1.3e-4 vs autograd at filter sizes 2/4/8/12; `get_global_translation` bit-equal on both dumped pairs (coarse-step quirks reproduced); `small64_flow` gradient case worst 8.4e-4 vs float64 |
 | Joint residue+motion P/B training: alpha/beta reparam, composite, synchronous two-model step | `component/frame.py` (inter forward), `component/video.py::encode_one_frame` (one optimizer over both ccs) | done; `src/train/inter.rs`, `train_pair` in `src/train/trainer.rs` | frozen `comp`/`compp` cases: composite ≤2.4e-7, raw-output gradients ≤2.3e-7 vs autograd; `pair_step`/`pair_eval` reproduce upstream's joint forward |
 | Inter preset, warm-up candidates, motion pretrain, inter/motion headers | `training/presets.py::PresetInter`, `warmup.py`, `cfg/dec/{residue,motion}/*.cfg` | done; `Preset::inter`, `encode_training_pair`, `config::{header_inter,header_motion}` | unit-tested: odd candidates inject pretrained motion with gain-scaled latents; YUV `img_min_max` output transform init |
-| Video encode driver | `component/video.py::encode_one_frame`, `bitstream/encode.py` | done; `encode_video` in `src/unstable.rs` | generated 64×64 I/P/B stream decoded by upstream's own `decode_video`, reproducing the reported PSNRs exactly (I 41.72 / B 43.22 / P 40.80 dB); in-crate `video_ibp_encodes_and_decodes` covers coding order, header fields and multi-frame decode |
+| Video encode driver | `component/video.py::encode_one_frame`, `bitstream/encode.py` | done; `encode_planar_video` in `src/unstable.rs` | generated 64×64 I/P/B stream decoded by upstream's own `decode_video`, reproducing the reported PSNRs exactly (I 41.72 / B 43.22 / P 40.80 dB); in-crate `video_ibp_encodes_and_decodes` covers coding order, header fields and multi-frame decode |
 
 End to end on small64 (64×64, 2000 itr, λ 1e-3, hop; `examples/encode.rs`, 2026-10-17, one
 seed per side):
@@ -165,16 +165,17 @@ non-separable `kron(w, wᵀ)` upsampling kernels. The port follows that path.
 
 ## zencodec bridge
 
-The optional `zencodec` feature adds header-only probing, RGB8/RGB16 decode and custom
-`coolchic` format registration. Add `encoder` for public trainer-backed encode configurations.
+The `zencodec` bridge provides header-only probing, RGB8/RGB16 decode and custom
+`coolchic` format registration in every build. The `encoder` feature adds the
+trainer-backed encode configurations.
 The registered eight-byte still header is `00 10 01 00 00 00 80 00`: the 16-bit header-length
 field starts after three 12-bit fields, not at a byte boundary. This was checked against
 upstream's kodim14 stream and the writer's output. Detection is heuristic, not magic.
 
-RGB8 sRGB is the only encode descriptor. Nonidentity metadata orientation is baked through
-`zenpixels-convert`; YUV, HDR, other descriptors and video are refused. Finite working-memory
-budgets are refused because this codec has no complete heap accounting; it does not advertise
-memory-limit enforcement. Input/output bytes, dimensions, pixels and frames are checked.
+The packed bridge encodes RGB8 sRGB stills and animations. It bakes nonidentity orientation
+through `zenpixels-convert`. Use the native planar API for YUV and high-depth HDR encode.
+The bridge checks input/output bytes, dimensions, pixels and frames. It uses conservative
+working-memory estimates to preflight requests with a supplied memory budget.
 Cancellation reaches each training iteration, network quantization/RDOQ candidate and decode
 grid/stage. A whole convolution or latent grid is not interruptible. Quality mapping and
 resource estimates are uncalibrated/unknown, respectively.

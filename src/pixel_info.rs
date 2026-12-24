@@ -69,8 +69,12 @@ pub(crate) fn planar_declaration<'a>(
         "expected an external planar declaration",
     ))?;
     check_planar_info(declaration, data_type, bitdepth)?;
-    // Eight significant bits can use U8 or right-aligned U16. Older
-    // declarations made for Picture used U16 even for eight-bit streams.
+    if declaration.crop_origin.0.checked_add(width).is_none()
+        || declaration.crop_origin.1.checked_add(height).is_none()
+    {
+        return Err(Error::InvalidArgument("external planar geometry"));
+    }
+    // A declaration can use either U8 or right-aligned U16 for eight significant bits.
     if ![SampleType::U8, SampleType::U16].into_iter().any(|sample| {
         crate::decode::plane_formats(data_type, bitdepth, sample)
             .is_some_and(|formats| formats == declaration.planes.as_ref())

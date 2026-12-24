@@ -44,14 +44,26 @@ fn bench_decode(suite: &mut Suite) {
     for &(fixture, group) in CASES {
         let data = load_fixture_cool(fixture);
         // Validate once outside the timed loop.
-        let pic = zencoolchic::decode(&data, &zencoolchic::Limits::default()).unwrap();
-        let throughput_bytes = pic.planes.iter().map(|p| p.len() * 2).sum::<usize>() as u64;
+        let pic = zencoolchic::decode(&data, &zencoolchic::Limits::default(), None).unwrap();
+        let throughput_bytes = pic
+            .planes()
+            .iter()
+            .map(|p| {
+                u64::from(p.width())
+                    * u64::from(p.height())
+                    * u64::from(p.format().sample().bits() / 8)
+            })
+            .sum();
         suite.group(group, move |g| {
             g.throughput(zenbench::Throughput::Bytes(throughput_bytes));
             g.bench("decode", move |b| {
                 b.iter(|| {
-                    zencoolchic::decode(zenbench::black_box(&data), &zencoolchic::Limits::default())
-                        .unwrap()
+                    zencoolchic::decode(
+                        zenbench::black_box(&data),
+                        &zencoolchic::Limits::default(),
+                        None,
+                    )
+                    .unwrap()
                 })
             });
         });
@@ -70,8 +82,8 @@ fn main() {
     if std::env::args_os().len() <= 1 {
         for &(fixture, _) in CASES {
             let data = load_fixture_cool(fixture);
-            let pic = zencoolchic::decode(&data, &zencoolchic::Limits::default()).unwrap();
-            assert!(!pic.planes.is_empty());
+            let pic = zencoolchic::decode(&data, &zencoolchic::Limits::default(), None).unwrap();
+            assert!(!pic.planes().is_empty());
         }
         return;
     }

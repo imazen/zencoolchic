@@ -12,11 +12,9 @@ publish = false
 
 [features]
 default = []
-std = ["zenpixels/std", "zencodec?/std"]
+std = ["zenpixels/std", "zencodec/std"]
 # Training, quantization and bitstream writer.
-encoder = ["std", "dep:rayon", "dep:enough"]
-# Codec trait bridge; add encoder for the encode half.
-zencodec = ["dep:zencodec", "dep:whereat", "dep:enough", "dep:zenpixels-convert"]
+encoder = ["std", "dep:rayon", "dep:zenpixels-convert"]
 # Differential tests against checked-in upstream reference dumps.
 oracle = ["std", "encoder"]
 
@@ -26,11 +24,11 @@ libm = "0.2.16"
 magetypes = "0.9.33"
 rayon = { version = "1.12.0", optional = true }
 
-zencodec = { version = "0.2.0", optional = true, default-features = false }
+zencodec = { version = "0.2.0", default-features = false }
 zenpixels = { version = "0.6.0", default-features = false }
 zenpixels-convert = { version = "0.6.2", optional = true, default-features = false }
-whereat = { version = "0.1.5", optional = true }
-enough = { version = "0.4.5", optional = true, default-features = false }
+whereat = "0.1.5"
+enough = { version = "0.4.5", default-features = false }
 
 [dev-dependencies]
 zencodec-testkit = "0.2.0"
@@ -72,7 +70,7 @@ required-features = ["encoder"]
 
 [[example]]
 name = "codec_encode"
-required-features = ["encoder", "zencodec"]
+required-features = ["encoder"]
 
 [[example]]
 name = "encvideo"

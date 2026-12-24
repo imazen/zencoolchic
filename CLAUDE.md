@@ -28,7 +28,7 @@ Then read `docs/REMAINING-WORK.md` for missing behavior, source entry points and
 ## Commands
 
 - `just check` (includes codec conformance and the frozen upstream oracle)
-- `just oracle-all`, or `cargo test --release --features oracle,zencodec`
+- `just oracle-all`, or `cargo test --release --features oracle`
 - `just oracle-dump` regenerates decoder dumps with the upstream venv; ordinary tests do
   not regenerate references. See `tests/fixtures/upstream/README.md`.
 

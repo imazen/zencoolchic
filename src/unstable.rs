@@ -137,35 +137,6 @@ pub struct EncodeReport {
     pub bitstream: Vec<u8>,
 }
 
-/// One sample plane of a frame to encode: tightly packed `width × height`
-/// unsigned samples in `0 ..= (1 << bitdepth) - 1`, top-left first.
-#[derive(Clone, Copy, Debug)]
-pub struct Plane<'a> {
-    pub width: u32,
-    pub height: u32,
-    pub samples: &'a [u16],
-}
-
-/// Encodes an interleaved 8-bit RGB picture: training, network quantization, bitstream.
-pub fn encode_rgb8(
-    rgb: &[u8],
-    width: u32,
-    height: u32,
-    opt: &TrainOptions,
-    log: &mut dyn FnMut(String),
-) -> crate::Result<EncodeReport> {
-    encode_pixels(rgb_view(rgb, width, height)?, opt, log)
-}
-
-fn rgb_view(rgb: &[u8], width: u32, height: u32) -> crate::Result<PixelView<'_>> {
-    validate_dimensions(width, height)?;
-    if u64::from(width) * u64::from(height) * 3 != rgb.len() as u64 {
-        return Err(Error::InvalidArgument("rgb buffer size"));
-    }
-    PixelView::from_bytes(rgb, width, height, PixelFormat::RGB8_SRGB)
-        .map_err(|_| Error::InvalidArgument("rgb geometry"))
-}
-
 /// Encodes a packed sRGB8 view, including padded rows or banded storage.
 /// Apply pending orientation before calling. The stream carries no color tag.
 pub fn encode_pixels(
@@ -207,58 +178,6 @@ pub fn encode_planar_with_info(
     let report =
         encode_planar_with_stop(data_type, bitdepth, planes, opt, log, &enough::Unstoppable)?;
     Ok((report, info))
-}
-
-/// Encodes a planar frame: `planes` follow `frame_data_type` layout — three
-/// full-resolution planes for `Rgb`/`Yuv444`, or a full-resolution luma plane
-/// followed by two half-resolution chroma planes for `Yuv420` (which requires
-/// even luma dimensions). Samples are integers in `0 ..= (1 << bitdepth) - 1`.
-/// [`Tune::Wasserstein`] needs a full-resolution three-channel frame: it is
-/// rejected for `Yuv420`, matching upstream.
-pub fn encode_frame(
-    frame_data_type: crate::FrameDataType,
-    bitdepth: u8,
-    planes: &[Plane<'_>],
-    opt: &TrainOptions,
-    log: &mut dyn FnMut(String),
-) -> crate::Result<EncodeReport> {
-    encode_planar_with_stop(
-        frame_data_type,
-        bitdepth,
-        legacy_planes(frame_data_type, bitdepth, planes)?,
-        opt,
-        log,
-        &enough::Unstoppable,
-    )
-}
-
-fn legacy_planes<'a>(
-    data_type: FrameDataType,
-    bitdepth: u8,
-    planes: &[Plane<'a>],
-) -> crate::Result<[PlaneView<'a>; 3]> {
-    if !(8..=16).contains(&bitdepth) {
-        return Err(Error::InvalidArgument("bitdepth must be 8..=16"));
-    }
-    // Legacy slices contain complete sample values. Keep all bits available
-    // for validation against the caller's separate bitdepth parameter.
-    let formats = crate::decode::plane_formats(data_type, 16, SampleType::U16)
-        .ok_or(Error::InvalidArgument("frame type or bitdepth"))?;
-    let [r, g, b] = planes else {
-        return Err(Error::InvalidArgument("expected three planes"));
-    };
-    let view = |p: &Plane<'a>, format| {
-        if u64::from(p.width) * u64::from(p.height) != p.samples.len() as u64 {
-            return Err(Error::InvalidArgument("plane buffer size"));
-        }
-        PlaneView::from_samples(p.samples, p.width, p.height, format)
-            .map_err(|_| Error::InvalidArgument("plane geometry"))
-    };
-    Ok([
-        view(r, formats[0])?,
-        view(g, formats[1])?,
-        view(b, formats[2])?,
-    ])
 }
 
 fn planar_samples<'a>(
@@ -328,7 +247,7 @@ fn planar_input<'a>(
             data_type != FrameDataType::Rgb || range != zenpixels::SignalRange::Full
         })
         || frame
-            .effective_alpha()
+            .alpha_override()
             .is_some_and(|alpha| alpha != zenpixels::AlphaMode::None)
         || frame.chroma_siting() != ChromaSiting::Unknown
         || frame
@@ -485,7 +404,7 @@ fn encode_planar_with_stop(
     })
 }
 
-/// Inter-frame settings for [`encode_video`] (upstream `--warp_filter_size` and
+/// Inter-frame settings for [`encode_planar_video`] (upstream `--warp_filter_size` and
 /// `--n_itr_pretrain_motion` plus the external optical-flow hook replacing
 /// upstream's internal RAFT call).
 #[derive(Default)]
@@ -533,7 +452,7 @@ pub struct VideoFrameReport {
     pub psnr_db: f64,
 }
 
-/// Result of [`encode_video`].
+/// Result of [`encode_planar_video`].
 #[derive(Clone, Debug)]
 pub struct VideoReport {
     /// Per-frame results in coding order.
@@ -570,51 +489,10 @@ fn finish_cc(
     crate::write::write_coolchic_full(hdr, &ints, &grids)
 }
 
-/// Encodes a video: upstream `encode_one_frame` iterated in coding order.
-/// `frames` are display-order planar frames (same layout rules as
-/// [`encode_frame`]); `intra_pos`/`p_pos` mark I/P display positions exactly
-/// like upstream's `--intra_pos`/`--p_pos` (every other position is a B frame —
-/// both the first and last display index must be I or P). Every decoded frame
-/// is kept and handed to later frames as a warping reference, so a stream
-/// encodes deterministically and round-trips through [`crate::decode_video`].
-///
-/// Inter frames use [`Tune`]'s distortion on the composited picture (upstream's
-/// joint objective) — [`Tune::Wasserstein`] is allowed on YUV444/RGB video and
-/// attaches common randomness to the residue model only, like upstream.
-#[allow(clippy::too_many_arguments)]
-pub fn encode_video(
-    frame_data_type: crate::FrameDataType,
-    bitdepth: u8,
-    frames: &[&[Plane<'_>]],
-    intra_pos: &[u32],
-    p_pos: &[u32],
-    opt: &TrainOptions,
-    vopt: &mut VideoOptions<'_>,
-    log: &mut dyn FnMut(String),
-) -> crate::Result<VideoReport> {
-    if frames.len() > crate::header::MAX_VIDEO_FRAMES {
-        return Err(Error::LimitExceeded("frames"));
-    }
-    let frames = frames
-        .iter()
-        .map(|planes| legacy_planes(frame_data_type, bitdepth, planes))
-        .collect::<crate::Result<Vec<_>>>()?;
-    encode_video_planes(
-        frame_data_type,
-        bitdepth,
-        &frames,
-        intra_pos,
-        p_pos,
-        opt,
-        vopt,
-        log,
-        &enough::Unstoppable,
-    )
-}
-
-/// Encodes display-order planar views using the same GOP and training options as
-/// [`encode_video`]. All frames must have the same layout and sample precision.
-#[allow(clippy::too_many_arguments)]
+/// Encode frames in display order with the given I/P positions.
+/// All frames share a layout and sample precision. B frames need a past and
+/// future reference. Inter frames reference earlier reconstructions in coding
+/// order. See [`VideoOptions`] for motion settings.
 pub fn encode_planar_video(
     frames: &[PlanarView<'_>],
     intra_pos: &[u32],
@@ -1292,46 +1170,30 @@ fn run_training(
     trainer::encode_training(pb, template, &preset, opt.seed, &mut progress, stop)
 }
 
-/// Trains a Cool-chic on an interleaved 8-bit RGB picture. `log` receives one line per
-/// validation.
-pub fn train_rgb8(
-    rgb: &[u8],
-    width: u32,
-    height: u32,
+/// Train on packed sRGB8 pixels. `log` receives one line per validation.
+pub fn train_pixels(
+    pixels: PixelView<'_>,
     opt: &TrainOptions,
     log: &mut dyn FnMut(String),
 ) -> crate::Result<TrainReport> {
-    let buf = rgb8_planar(&rgb_view(rgb, width, height)?)?;
-    let (data_type, depth, planes) = planar_samples(&buf.as_view())?;
-    train_planar(data_type, depth, &planes, opt, log)
+    if !is_srgb8(&pixels) || !pixels.orientation().is_identity() {
+        return Err(Error::InvalidArgument("expected oriented sRGB8 pixels"));
+    }
+    let buf = rgb8_planar(&pixels)?;
+    train_planar(buf.as_view(), opt, log)
 }
 
-/// Trains a Cool-chic on a planar frame (same layout rules as [`encode_frame`]).
-pub fn train_frame(
-    frame_data_type: crate::FrameDataType,
-    bitdepth: u8,
-    planes: &[Plane<'_>],
+/// Train on planar pixels accepted by [`encode_planar_with_info`].
+pub fn train_planar(
+    frame: PlanarView<'_>,
     opt: &TrainOptions,
     log: &mut dyn FnMut(String),
 ) -> crate::Result<TrainReport> {
-    train_planar(
-        frame_data_type,
-        bitdepth,
-        &legacy_planes(frame_data_type, bitdepth, planes)?,
-        opt,
-        log,
-    )
-}
-
-fn train_planar(
-    frame_data_type: FrameDataType,
-    bitdepth: u8,
-    planes: &[PlaneView<'_>; 3],
-    opt: &TrainOptions,
-    log: &mut dyn FnMut(String),
-) -> crate::Result<TrainReport> {
+    let (frame_data_type, bitdepth, planes) = planar_samples(&frame)?;
+    // Refuse the same contradictory declarations as the encoder.
+    external_planar_info(&frame, frame_data_type, bitdepth)?;
     let (_hdr, shape, template, target, wass, dist, gain, n_pix, out_init) =
-        setup(frame_data_type, bitdepth, planes, opt)?;
+        setup(frame_data_type, bitdepth, &planes, opt)?;
     let pb = Problem {
         shape: &shape,
         target: &target,
@@ -1355,18 +1217,15 @@ fn train_planar(
 
 /// Runs `n` training steps (main-phase settings) and returns milliseconds per step; for
 /// benchmarks and profiles.
-pub fn bench_train_steps(
-    rgb: &[u8],
-    width: u32,
-    height: u32,
-    arch: u8,
-    n: usize,
-) -> crate::Result<f64> {
+pub fn bench_train_steps(pixels: PixelView<'_>, arch: u8, n: usize) -> crate::Result<f64> {
+    if !is_srgb8(&pixels) || !pixels.orientation().is_identity() {
+        return Err(Error::InvalidArgument("expected oriented sRGB8 pixels"));
+    }
     let opt = TrainOptions {
         arch,
         ..Default::default()
     };
-    let buf = rgb8_planar(&rgb_view(rgb, width, height)?)?;
+    let buf = rgb8_planar(&pixels)?;
     let (data_type, depth, planes) = planar_samples(&buf.as_view())?;
     let (_hdr, shape, template, target, wass, dist, gain, _n_pix, out_init) =
         setup(data_type, depth, &planes, &opt)?;
@@ -1403,6 +1262,47 @@ pub fn bench_train_steps(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rgb_view(data: &[u8], width: u32, height: u32) -> PixelView<'_> {
+        PixelView::from_bytes(data, width, height, PixelFormat::RGB8_SRGB).unwrap()
+    }
+
+    fn planar<'a>(
+        kind: FrameDataType,
+        depth: u32,
+        w: usize,
+        h: usize,
+        samples: [&'a [u16]; 3],
+    ) -> PlanarView<'a> {
+        let formats = crate::decode::plane_formats(kind, depth, SampleType::U16).unwrap();
+        let planes = core::array::from_fn::<_, 3, _>(|i| {
+            let (dx, dy) = formats[i].subsampling_divisors();
+            PlaneView::from_samples(
+                samples[i],
+                w as u32 / u32::from(dx),
+                h as u32 / u32::from(dy),
+                formats[i],
+            )
+            .unwrap()
+        });
+        PlanarView::new(w as u32, h as u32, &planes).unwrap()
+    }
+
+    fn rgb_video(data: &[Vec<u16>], w: usize, h: usize, depth: u32) -> Vec<PlanarView<'_>> {
+        let n = w * h;
+        data.iter()
+            .map(|d| {
+                planar(
+                    FrameDataType::Rgb,
+                    depth,
+                    w,
+                    h,
+                    [&d[..n], &d[n..2 * n], &d[2 * n..]],
+                )
+            })
+            .collect()
+    }
+
     use alloc::vec;
 
     /// `Tune::Wasserstein` with embedded miniature feature weights: the whole path
@@ -1440,24 +1340,76 @@ mod tests {
             rdoq: false,
             ..Default::default()
         };
-        let report = encode_rgb8(&rgb, w as u32, h as u32, &opt, &mut |_| {}).unwrap();
+        let report = encode_pixels(rgb_view(&rgb, w as u32, h as u32), &opt, &mut |_| {}).unwrap();
         assert!(report.trained.loss.is_finite());
         let (_, rest) = crate::header::VideoHeader::parse(&report.bitstream).unwrap();
         let (_, rest) = crate::header::FrameHeader::parse(rest).unwrap();
         let (ch, _) = crate::header::CoolChicHeader::parse(rest).unwrap();
         assert!(ch.flag_common_randomness);
-        let pic = crate::decode(&report.bitstream, &crate::Limits::default()).unwrap();
-        assert_eq!((pic.width, pic.height), (w as u32, h as u32));
+        let pic = crate::decode(&report.bitstream, &crate::Limits::default(), None).unwrap();
+        assert_eq!((pic.width(), pic.height()), (w as u32, h as u32));
+    }
+
+    /// Contradictory color facts are refused before any training starts.
+    #[test]
+    fn planar_entry_points_reject_contradictory_metadata() {
+        use zenpixels::{AlphaMode, MatrixCoefficients, SignalRange};
+        let samples = [0u16, 1, 2, 3];
+        let frame = planar(FrameDataType::Yuv444, 10, 2, 2, [&samples; 3]);
+        // Too few iterations: reaching `setup` reports a different error.
+        let opt = TrainOptions {
+            n_itr: 0,
+            ..Default::default()
+        };
+        let conflict = |frame: PlanarView<'_>| {
+            let message = "external matrix, chroma geometry or alpha conflicts with frame layout";
+            let trained = train_planar(frame.clone(), &opt, &mut |_| {}).err();
+            let encoded = encode_planar_with_info(frame, &opt, &mut |_| {}).err();
+            assert_eq!(trained, Some(Error::InvalidArgument(message)));
+            assert_eq!(trained, encoded);
+        };
+        conflict(
+            frame
+                .clone()
+                .with_matrix_coefficients(MatrixCoefficients::IDENTITY),
+        );
+        conflict(frame.clone().with_chroma_siting(ChromaSiting::TopLeft));
+        let alpha = frame.clone().with_alpha_override(AlphaMode::Straight);
+        conflict(alpha.clone());
+        assert_eq!(
+            encode_planar(alpha, &opt, &mut |_| {}).err(),
+            Some(Error::InvalidArgument(
+                "use encode_planar_with_info for external color metadata"
+            ))
+        );
+        let ranges = frame
+            .clone()
+            .with_color(ColorSpace::SRGB)
+            .with_range_override(SignalRange::Narrow);
+        assert_eq!(
+            train_planar(ranges, &opt, &mut |_| {}).err(),
+            Some(Error::InvalidArgument("conflicting external signal ranges"))
+        );
+        // Consistent metadata gets past validation to the settings check.
+        assert_eq!(
+            train_planar(
+                frame.with_matrix_coefficients(MatrixCoefficients::BT2020_NCL),
+                &opt,
+                &mut |_| {}
+            )
+            .err(),
+            Some(Error::InvalidArgument(
+                "lr must be positive, iterations >= 2000, arch <= 3"
+            ))
+        );
     }
 
     /// `Tune::Wasserstein` without [`TrainOptions::vgg`] is an argument error.
     #[test]
     fn wasserstein_tune_requires_vgg_weights() {
         let rgb = vec![0u8; 3 * 16 * 16];
-        let e = encode_rgb8(
-            &rgb,
-            16,
-            16,
+        let e = encode_pixels(
+            rgb_view(&rgb, 16, 16),
             &TrainOptions {
                 tune: Tune::Wasserstein,
                 ..Default::default()
@@ -1480,22 +1432,15 @@ mod tests {
                     .collect()
             })
             .collect();
-        let planes: Vec<Plane> = planes_data
-            .iter()
-            .enumerate()
-            .map(|(c, s)| {
-                let (pw, ph) = if c == 0 { (w, h) } else { (w / 2, h / 2) };
-                Plane {
-                    width: pw as u32,
-                    height: ph as u32,
-                    samples: s,
-                }
-            })
-            .collect();
-        let report = encode_frame(
-            crate::FrameDataType::Yuv420,
+        let frame = planar(
+            FrameDataType::Yuv420,
             8,
-            &planes,
+            w,
+            h,
+            core::array::from_fn(|i| planes_data[i].as_slice()),
+        );
+        let report = encode_planar(
+            frame,
             &TrainOptions {
                 arch: 3,
                 rdoq: false,
@@ -1508,7 +1453,8 @@ mod tests {
         let (fh, _) = crate::header::FrameHeader::parse(rest).unwrap();
         assert_eq!(fh.frame_data_type, crate::FrameDataType::Yuv420);
         assert_eq!(fh.bitdepth, 8);
-        let frames = crate::decode_video(&report.bitstream, &crate::Limits::default()).unwrap();
+        let frames =
+            crate::decode_video(&report.bitstream, &crate::Limits::default(), None).unwrap();
         assert_eq!(frames.len(), 1);
         // A trained model approximates the target within its latent capacity;
         // the point of this test is the plumbing, not the quality.
@@ -1524,10 +1470,8 @@ mod tests {
         let rgb: Vec<u8> = (0..3 * 16 * 16)
             .map(|i| ((i * 7 + 13) % 256) as u8)
             .collect();
-        let report = encode_rgb8(
-            &rgb,
-            16,
-            16,
+        let report = encode_pixels(
+            rgb_view(&rgb, 16, 16),
             &TrainOptions {
                 arch: 3,
                 rdoq: false,
@@ -1578,8 +1522,8 @@ mod tests {
                 (3, 3, true, false)
             ]
         );
-        let pic = crate::decode(&report.bitstream, &crate::Limits::default()).unwrap();
-        assert_eq!((pic.width, pic.height), (16, 16));
+        let pic = crate::decode(&report.bitstream, &crate::Limits::default(), None).unwrap();
+        assert_eq!((pic.width(), pic.height()), (16, 16));
         assert!(report.quantized.psnr_db > 10.0);
     }
 
@@ -1589,10 +1533,8 @@ mod tests {
     fn custom_arch_rejects_bad_values() {
         let rgb: Vec<u8> = vec![128u8; 3 * 16 * 16];
         let try_custom = |m: ModuleArch| {
-            encode_rgb8(
-                &rgb,
-                16,
-                16,
+            encode_pixels(
+                rgb_view(&rgb, 16, 16),
                 &TrainOptions {
                     arch: 3,
                     rdoq: false,
@@ -1650,10 +1592,8 @@ mod tests {
         let rgb: Vec<u8> = (0..3 * 16 * 16)
             .map(|i| ((i * 7 + 13) % 256) as u8)
             .collect();
-        let report = encode_rgb8(
-            &rgb,
-            16,
-            16,
+        let report = encode_pixels(
+            rgb_view(&rgb, 16, 16),
             &TrainOptions {
                 arch: 3,
                 rdoq: false,
@@ -1668,15 +1608,13 @@ mod tests {
         let (ch, _) = crate::header::CoolChicHeader::parse(rest).unwrap();
         assert_eq!(ch.latent_resolution, [2, 4]);
         assert_eq!(ch.final_upsampling, crate::header::FinalUpsampling::Bicubic);
-        let pic = crate::decode(&report.bitstream, &crate::Limits::default()).unwrap();
-        assert_eq!((pic.width, pic.height), (16, 16));
+        let pic = crate::decode(&report.bitstream, &crate::Limits::default(), None).unwrap();
+        assert_eq!((pic.width(), pic.height()), (16, 16));
         assert!(report.quantized.psnr_db > 10.0);
         // The incompatible combination upstream cannot run is refused early.
         assert!(matches!(
-            encode_rgb8(
-                &rgb,
-                16,
-                16,
+            encode_pixels(
+                rgb_view(&rgb, 16, 16),
                 &TrainOptions {
                     tune: Tune::Wasserstein,
                     latent_res: Some((2, 4)),
@@ -1702,18 +1640,15 @@ mod tests {
                     .collect()
             })
             .collect();
-        let planes: Vec<Plane> = planes_data
-            .iter()
-            .map(|s| Plane {
-                width: w as u32,
-                height: h as u32,
-                samples: s,
-            })
-            .collect();
-        let report = encode_frame(
-            crate::FrameDataType::Yuv444,
+        let frame = planar(
+            FrameDataType::Yuv444,
             10,
-            &planes,
+            w,
+            h,
+            core::array::from_fn(|i| planes_data[i].as_slice()),
+        );
+        let report = encode_planar(
+            frame,
             &TrainOptions {
                 arch: 3,
                 rdoq: false,
@@ -1726,8 +1661,8 @@ mod tests {
         let (fh, _) = crate::header::FrameHeader::parse(rest).unwrap();
         assert_eq!(fh.frame_data_type, crate::FrameDataType::Yuv444);
         assert_eq!(fh.bitdepth, 10);
-        let pic = crate::decode(&report.bitstream, &crate::Limits::default()).unwrap();
-        assert_eq!((pic.width, pic.height), (w as u32, h as u32));
+        let pic = crate::decode(&report.bitstream, &crate::Limits::default(), None).unwrap();
+        assert_eq!((pic.width(), pic.height()), (w as u32, h as u32));
     }
 
     /// A three-frame video (I0, B1, P2 — the minimal GOP exercising every frame
@@ -1743,28 +1678,14 @@ mod tests {
                     .collect()
             })
             .collect();
-        let frames: Vec<Vec<Plane>> = data
-            .iter()
-            .map(|d| {
-                (0..3)
-                    .map(|c| Plane {
-                        width: w as u32,
-                        height: h as u32,
-                        samples: &d[c * w * h..(c + 1) * w * h],
-                    })
-                    .collect()
-            })
-            .collect();
-        let views: Vec<&[Plane]> = frames.iter().map(|f| f.as_slice()).collect();
+        let views = rgb_video(&data, w, h, 8);
         let opt = TrainOptions {
             arch: 3,
             n_itr: 2000,
             rdoq: false,
             ..Default::default()
         };
-        let report = encode_video(
-            crate::FrameDataType::Rgb,
-            8,
+        let report = encode_planar_video(
             &views,
             &[0],
             &[2],
@@ -1792,6 +1713,7 @@ mod tests {
                 max_frames: 8,
                 ..Default::default()
             },
+            None,
         )
         .unwrap();
         assert_eq!(decoded.len(), 3);
@@ -1809,7 +1731,7 @@ mod tests {
         assert!(
             decoded
                 .iter()
-                .all(|f| f.width == w as u32 && f.height == h as u32)
+                .all(|f| f.width() == w as u32 && f.height() == h as u32)
         );
     }
 
@@ -1829,37 +1751,21 @@ mod tests {
                 f
             })
             .collect();
-        let frames: Vec<Vec<Plane>> = data
+        let views: Vec<_> = data
             .iter()
             .map(|d| {
-                let luma = Plane {
-                    width: w as u32,
-                    height: h as u32,
-                    samples: &d[..w * h],
-                };
-                let u = Plane {
-                    width: cw as u32,
-                    height: ch as u32,
-                    samples: &d[w * h..w * h + cw * ch],
-                };
-                let v = Plane {
-                    width: cw as u32,
-                    height: ch as u32,
-                    samples: &d[w * h + cw * ch..],
-                };
-                alloc::vec![luma, u, v]
+                let (luma, chroma) = d.split_at(w * h);
+                let (cb, cr) = chroma.split_at(cw * ch);
+                planar(FrameDataType::Yuv420, 8, w, h, [luma, cb, cr])
             })
             .collect();
-        let views: Vec<&[Plane]> = frames.iter().map(|f| f.as_slice()).collect();
         let opt = TrainOptions {
             arch: 3,
             n_itr: 2000,
             rdoq: false,
             ..Default::default()
         };
-        let report = encode_video(
-            crate::FrameDataType::Yuv420,
-            8,
+        let report = encode_planar_video(
             &views,
             &[0],
             &[2],
@@ -1875,16 +1781,17 @@ mod tests {
                 max_frames: 8,
                 ..Default::default()
             },
+            None,
         )
         .unwrap();
         assert_eq!(decoded.len(), 3);
         assert!(
             decoded
                 .iter()
-                .all(|f| f.data_type == crate::FrameDataType::Yuv420)
+                .all(|f| f.data_type() == crate::FrameDataType::Yuv420)
         );
         // Stored chroma at half resolution, like upstream's avg_pool2d.
-        assert_eq!(decoded[0].plane_dims[1], (cw as u32, ch as u32));
+        assert_eq!(decoded[0].plane_dimensions(1), Some((cw as u32, ch as u32)));
     }
 
     /// RDOQ scores each candidate through the inter composite (the partner
@@ -1900,28 +1807,14 @@ mod tests {
                     .collect()
             })
             .collect();
-        let frames: Vec<Vec<Plane>> = data
-            .iter()
-            .map(|d| {
-                (0..3)
-                    .map(|c| Plane {
-                        width: w as u32,
-                        height: h as u32,
-                        samples: &d[c * w * h..(c + 1) * w * h],
-                    })
-                    .collect()
-            })
-            .collect();
-        let views: Vec<&[Plane]> = frames.iter().map(|f| f.as_slice()).collect();
+        let views = rgb_video(&data, w, h, 8);
         let opt = TrainOptions {
             arch: 3,
             n_itr: 2000,
             rdoq: true,
             ..Default::default()
         };
-        let report = encode_video(
-            crate::FrameDataType::Rgb,
-            8,
+        let report = encode_planar_video(
             &views,
             &[0],
             &[1],
@@ -1938,6 +1831,7 @@ mod tests {
                 max_frames: 8,
                 ..Default::default()
             },
+            None,
         )
         .unwrap();
         assert_eq!(decoded.len(), 2);
@@ -1958,19 +1852,7 @@ mod tests {
                     .collect()
             })
             .collect();
-        let frames: Vec<Vec<Plane>> = data
-            .iter()
-            .map(|d| {
-                (0..3)
-                    .map(|c| Plane {
-                        width: w as u32,
-                        height: h as u32,
-                        samples: &d[c * w * h..(c + 1) * w * h],
-                    })
-                    .collect()
-            })
-            .collect();
-        let views: Vec<&[Plane]> = frames.iter().map(|f| f.as_slice()).collect();
+        let views = rgb_video(&data, w, h, 10);
         let opt = TrainOptions {
             arch: 3,
             n_itr: 2000,
@@ -1997,17 +1879,7 @@ mod tests {
             custom_residue: None,
             custom_motion: None,
         };
-        let report = encode_video(
-            crate::FrameDataType::Rgb,
-            10,
-            &views,
-            &[0],
-            &[2],
-            &opt,
-            &mut vopt,
-            &mut |_| {},
-        )
-        .unwrap();
+        let report = encode_planar_video(&views, &[0], &[2], &opt, &mut vopt, &mut |_| {}).unwrap();
         // The estimator ran once per inter frame, in coding order (P2 then B1),
         // with one field per reference.
         assert_eq!(*calls.borrow(), [(2, 1), (1, 2)]);
@@ -2024,10 +1896,11 @@ mod tests {
                 max_frames: 8,
                 ..Default::default()
             },
+            None,
         )
         .unwrap();
         assert_eq!(decoded.len(), 3);
-        assert!(decoded.iter().all(|f| f.bitdepth == 10));
+        assert!(decoded.iter().all(|f| f.bitdepth() == 10));
     }
 
     /// `custom`/`custom_residue`/`custom_motion` apply to the I-, P-residue
@@ -2044,19 +1917,7 @@ mod tests {
                     .collect()
             })
             .collect();
-        let frames: Vec<Vec<Plane>> = data
-            .iter()
-            .map(|d| {
-                (0..3)
-                    .map(|c| Plane {
-                        width: w as u32,
-                        height: h as u32,
-                        samples: &d[c * w * h..(c + 1) * w * h],
-                    })
-                    .collect()
-            })
-            .collect();
-        let views: Vec<&[Plane]> = frames.iter().map(|f| f.as_slice()).collect();
+        let views = rgb_video(&data, w, h, 8);
         let opt = TrainOptions {
             arch: 3,
             n_itr: 2000,
@@ -2083,17 +1944,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let report = encode_video(
-            crate::FrameDataType::Rgb,
-            8,
-            &views,
-            &[0],
-            &[1],
-            &opt,
-            &mut vopt,
-            &mut |_| {},
-        )
-        .unwrap();
+        let report = encode_planar_video(&views, &[0], &[1], &opt, &mut vopt, &mut |_| {}).unwrap();
         // The first CoolChicHeader in the stream is the I-frame's, carrying
         // the `custom` overrides.
         let (_, rest) = crate::header::VideoHeader::parse(&report.bitstream).unwrap();
@@ -2114,6 +1965,7 @@ mod tests {
                 max_frames: 2,
                 ..Default::default()
             },
+            None,
         )
         .unwrap();
         assert_eq!(decoded.len(), 2);
@@ -2133,19 +1985,7 @@ mod tests {
                     .collect()
             })
             .collect();
-        let frames: Vec<Vec<Plane>> = data
-            .iter()
-            .map(|d| {
-                (0..3)
-                    .map(|c| Plane {
-                        width: w as u32,
-                        height: h as u32,
-                        samples: &d[c * w * h..(c + 1) * w * h],
-                    })
-                    .collect()
-            })
-            .collect();
-        let views: Vec<&[Plane]> = frames.iter().map(|f| f.as_slice()).collect();
+        let views = rgb_video(&data, w, h, 8);
         let opt = TrainOptions {
             arch: 3,
             n_itr: 2000,
@@ -2160,17 +2000,8 @@ mod tests {
                 custom_residue: None,
                 custom_motion: None,
             };
-            let report = encode_video(
-                crate::FrameDataType::Rgb,
-                8,
-                &views,
-                &[0],
-                &[1],
-                &opt,
-                &mut vopt,
-                &mut |_| {},
-            )
-            .unwrap();
+            let report =
+                encode_planar_video(&views, &[0], &[1], &opt, &mut vopt, &mut |_| {}).unwrap();
             assert_eq!(report.frames[1].header.warp_filter_size, Some(filter));
             assert!(report.frames.iter().all(|f| f.psnr_db.is_finite()));
             let decoded = crate::decode_video(
@@ -2179,81 +2010,97 @@ mod tests {
                     max_frames: 4,
                     ..Default::default()
                 },
+                None,
             )
             .unwrap();
             assert_eq!(decoded.len(), 2);
         }
     }
 
-    /// Plane layout, dimension and sample-range violations are argument errors.
     #[test]
     fn frame_input_validation() {
-        let ok: Vec<Plane> = (0..3)
-            .map(|c| {
-                let (pw, ph) = if c == 0 { (16u32, 16u32) } else { (8u32, 8u32) };
-                Plane {
-                    width: pw,
-                    height: ph,
-                    samples: &[0u16; 256][..pw as usize * ph as usize],
-                }
-            })
-            .collect();
+        use zenpixels::{BitPacking, PlaneFormat, PlaneRole};
         let opt = TrainOptions::default();
-        let mut log = |_| {};
-        // Odd luma dims for yuv420.
-        let mut odd = ok.clone();
-        odd[0] = Plane {
-            width: 15,
-            height: 16,
-            samples: &[0u16; 240],
+        let luma = [0u16; 16 * 16];
+        let chroma = [0u16; 8 * 8];
+        let format = |role, depth| {
+            let format = PlaneFormat::new(role, SampleType::U16)
+                .try_with_packing(BitPacking::lsb(depth).unwrap())
+                .unwrap();
+            if role == PlaneRole::Y {
+                format
+            } else {
+                format.with_subsampling_420()
+            }
         };
-        for (fdt, bd, planes, label) in [
-            (crate::FrameDataType::Yuv420, 8u8, &odd[..], "odd luma"),
-            (crate::FrameDataType::Yuv420, 7, &ok[..], "bitdepth"),
-            (crate::FrameDataType::Flow, 8, &ok[..], "flow"),
-            (crate::FrameDataType::Rgb, 8, &ok[..], "plane dims"),
-        ] {
-            assert!(
-                matches!(
-                    encode_frame(fdt, bd, planes, &opt, &mut log),
-                    Err(crate::Error::InvalidArgument(_))
-                ),
-                "{label}"
-            );
+        let chroma_plane =
+            |role, depth| PlaneView::from_samples(&chroma, 8, 8, format(role, depth)).unwrap();
+        let y = |width, depth| {
+            PlaneView::from_samples(&luma, width, 16, format(PlaneRole::Y, depth)).unwrap()
+        };
+        for (width, depth, chroma_depth) in [(15, 8, 8), (16, 7, 7), (16, 8, 10)] {
+            let frame = PlanarView::new(
+                width,
+                16,
+                &[
+                    y(width, depth),
+                    chroma_plane(PlaneRole::Cb, chroma_depth),
+                    chroma_plane(PlaneRole::Cr, chroma_depth),
+                ],
+            )
+            .unwrap();
+            assert!(matches!(
+                encode_planar(frame, &opt, &mut |_| {}),
+                Err(Error::InvalidArgument(_))
+            ));
         }
-        // Out-of-range sample for the declared bitdepth.
-        let mut s255 = [0u16; 256];
-        s255[0] = 256;
-        let oor = [
-            Plane {
-                width: 16,
-                height: 16,
-                samples: &s255,
-            },
-            ok[1],
-            ok[2],
-        ];
+        let rgb = PlaneView::from_samples(
+            &luma,
+            16,
+            16,
+            PlaneFormat::new(PlaneRole::R, SampleType::U16),
+        )
+        .unwrap();
+        assert!(
+            PlanarView::new(
+                16,
+                16,
+                &[
+                    rgb,
+                    chroma_plane(PlaneRole::Cb, 8),
+                    chroma_plane(PlaneRole::Cr, 8)
+                ]
+            )
+            .is_err()
+        );
+        // A full-width numeric plane above the target range is never silently truncated.
+        let out_of_range = [256u16];
+        let plane = PlaneView::from_samples(
+            &out_of_range,
+            1,
+            1,
+            PlaneFormat::new(PlaneRole::R, SampleType::U16),
+        )
+        .unwrap();
         assert!(matches!(
-            encode_frame(crate::FrameDataType::Rgb, 8, &oor, &opt, &mut log),
-            Err(crate::Error::InvalidArgument(_))
+            append_plane(&mut Vec::new(), &plane, 255.0),
+            Err(Error::InvalidArgument("sample exceeds the bitdepth range"))
         ));
-        // Wasserstein on 4:2:0 is rejected.
+        let frame = planar(FrameDataType::Yuv420, 8, 16, 16, [&luma, &chroma, &chroma]);
         let dims = [(3usize, 4usize); 10];
         let weights = vec![0.01f32; dims.iter().map(|&(ci, co)| co * ci * 9 + co).sum()];
         let vgg = std::sync::Arc::new(Vgg16::from_dims(&dims, &weights).unwrap());
         assert!(matches!(
-            encode_frame(
-                crate::FrameDataType::Yuv420,
-                8,
-                &ok,
+            encode_planar(
+                frame,
                 &TrainOptions {
                     tune: Tune::Wasserstein,
                     vgg: Some(vgg),
                     ..Default::default()
                 },
-                &mut log
+                &mut |_| {}
             ),
-            Err(crate::Error::InvalidArgument(_))
+            Err(Error::InvalidArgument(_))
         ));
     }
 }

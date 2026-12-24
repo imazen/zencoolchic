@@ -36,40 +36,34 @@ fn fixture_with_bias(kind: FrameDataType, depth: u32, h: u32, w: u32, bias: [f32
     crate::write::write_image(&h, kind, depth, &values, &grids).unwrap()
 }
 
-/// A three-frame RGB video (I0, B1, P2 — coding order I,P,B) through
-/// `encode_video`, so the animation path exercises coding ≠ display order.
+/// A three-frame RGB video (I0, B1, P2) with different coding and display order.
 fn video_fixture() -> Vec<u8> {
-    use crate::unstable::{Plane, TrainOptions, VideoOptions, encode_video};
-    let (w, h) = (16usize, 16usize);
-    let data: Vec<Vec<u16>> = (0..3)
+    use crate::unstable::{TrainOptions, VideoOptions, encode_planar_video};
+    use zenpixels::{PlanarBuf, PlaneFormat, PlaneRole, RowAlign};
+    let formats = [PlaneRole::R, PlaneRole::G, PlaneRole::B]
+        .map(|role| PlaneFormat::new(role, SampleType::U8));
+    let frames: Vec<_> = (0..3)
         .map(|shift| {
-            (0..3 * w * h)
-                .map(|i| ((i * 5 + shift * 41) % 256) as u16)
-                .collect()
+            let mut frame = PlanarBuf::new_zeroed(16, 16, &formats, RowAlign::Tight).unwrap();
+            for (c, plane) in frame.planes_mut().iter_mut().enumerate() {
+                for y in 0..16 {
+                    for (x, code) in plane.row_mut(y).iter_mut().enumerate() {
+                        let i = c * 256 + y as usize * 16 + x;
+                        *code = ((i * 5 + shift * 41) % 256) as u8;
+                    }
+                }
+            }
+            frame
         })
         .collect();
-    let frames: Vec<Vec<Plane>> = data
-        .iter()
-        .map(|d| {
-            (0..3)
-                .map(|c| Plane {
-                    width: w as u32,
-                    height: h as u32,
-                    samples: &d[c * w * h..(c + 1) * w * h],
-                })
-                .collect()
-        })
-        .collect();
-    let views: Vec<&[Plane]> = frames.iter().map(|f| f.as_slice()).collect();
+    let views: Vec<_> = frames.iter().map(PlanarBuf::as_view).collect();
     let opt = TrainOptions {
         arch: 3,
         n_itr: 2000,
         rdoq: false,
         ..Default::default()
     };
-    encode_video(
-        FrameDataType::Rgb,
-        8,
+    encode_planar_video(
         &views,
         &[0],
         &[2],
@@ -79,6 +73,19 @@ fn video_fixture() -> Vec<u8> {
     )
     .unwrap()
     .bitstream
+}
+
+fn packed_rgb_codes(image: &crate::DecodedImage) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let sample_bytes = if image.bitdepth() == 8 { 1 } else { 2 };
+    for y in 0..image.height() {
+        for x in 0..image.width() as usize {
+            for plane in image.planes() {
+                bytes.extend_from_slice(&plane.row(y)[x * sample_bytes..(x + 1) * sample_bytes]);
+            }
+        }
+    }
+    bytes
 }
 
 fn fast_config() -> CoolChicEncoderConfig {
@@ -164,7 +171,7 @@ fn probe_needs_headers_only_and_refuses_yuv() {
 fn trait_decode_matches_native_and_u16_negotiation() {
     for depth in [8, 10, 16] {
         let bytes = fixture(FrameDataType::Rgb, depth);
-        let native = crate::decode(&bytes, &crate::Limits::default()).unwrap();
+        let native = crate::decode(&bytes, &crate::Limits::default(), None).unwrap();
         let out = CoolChicDecoderConfig
             .job()
             .decoder(Cow::Borrowed(&bytes), &[])
@@ -175,7 +182,7 @@ fn trait_decode_matches_native_and_u16_negotiation() {
         if depth == 8 {
             assert_eq!(
                 out.pixels().as_contiguous_bytes().unwrap(),
-                native.to_rgb8().unwrap()
+                packed_rgb_codes(&native)
             );
             let wide = CoolChicDecoderConfig
                 .job()
@@ -183,9 +190,7 @@ fn trait_decode_matches_native_and_u16_negotiation() {
                 .unwrap()
                 .decode()
                 .unwrap();
-            let want: Vec<u8> = native
-                .to_rgb8()
-                .unwrap()
+            let want: Vec<u8> = packed_rgb_codes(&native)
                 .iter()
                 .flat_map(|&v| (u16::from(v) * 257).to_ne_bytes())
                 .collect();
@@ -202,9 +207,7 @@ fn trait_decode_matches_native_and_u16_negotiation() {
                 BitPacking::U10_LSB
             };
             assert_eq!(pixels.format().layout().packing(), packing);
-            let expected: Vec<u8> = (0..12)
-                .flat_map(|i| native.planes.iter().flat_map(move |p| p[i].to_ne_bytes()))
-                .collect();
+            let expected = packed_rgb_codes(&native);
             assert_eq!(out.pixels().as_contiguous_bytes().unwrap(), expected);
             assert!(expected.iter().any(|&b| b != 0));
         }
@@ -237,6 +240,8 @@ fn decoder_caps_reject_before_pixel_work() {
             .with_limits(l)
             .probe(&bytes)
             .unwrap_err();
+        assert_eq!(e.error().codec(), Some("zencoolchic"));
+        assert!(e.error().detail().unwrap().is::<zencodec::LimitExceeded>());
         assert_eq!(category(e), ResourceError::Limits(kind).into());
     }
     let job = CoolChicDecoderConfig
@@ -584,7 +589,7 @@ fn tiny_encode_round_trip_and_stride_determinism() {
     let four = parallel
         .install(|| run(PixelView::new(&packed, 4, 3, 12, PixelFormat::RGB8_SRGB).unwrap()));
     assert_eq!(one.data(), four.data());
-    let native = crate::decode(a.data(), &crate::Limits::default()).unwrap();
+    let native = crate::decode(a.data(), &crate::Limits::default(), None).unwrap();
     let out = CoolChicDecoderConfig
         .job()
         .decoder(Cow::Borrowed(a.data()), &[])
@@ -593,7 +598,7 @@ fn tiny_encode_round_trip_and_stride_determinism() {
         .unwrap();
     assert_eq!(
         out.pixels().as_contiguous_bytes().unwrap(),
-        native.to_rgb8().unwrap()
+        packed_rgb_codes(&native)
     );
     assert_eq!((out.width(), out.height()), (4, 3));
     // A finite nonzero output cap must still be checked after writing.
@@ -683,6 +688,7 @@ fn animation_decoder_yields_display_order_frames() {
             max_frames: 8,
             ..Default::default()
         },
+        None,
     )
     .unwrap();
     assert_eq!(native.len(), 3);
@@ -702,7 +708,7 @@ fn animation_decoder_yields_display_order_frames() {
         assert_eq!(got.format(), &PixelFormat::RGB8_SRGB);
         assert_eq!(
             got.as_contiguous_bytes().unwrap(),
-            want.to_rgb8().unwrap().as_slice()
+            packed_rgb_codes(want).as_slice()
         );
     }
     assert!(dec.render_next_frame(None).unwrap().is_none());
@@ -817,9 +823,9 @@ fn orientation_is_baked_before_training_without_a_second_transform() {
                 .encode(pixels.clone())
                 .unwrap();
             assert_eq!(actual.data(), expected.data(), "{ori:?}");
-            let picture = crate::decode(actual.data(), &crate::Limits::default()).unwrap();
+            let picture = crate::decode(actual.data(), &crate::Limits::default(), None).unwrap();
             assert_eq!(
-                (picture.width, picture.height),
+                (picture.width(), picture.height()),
                 (oriented.width(), oriented.height())
             );
         }
@@ -1018,21 +1024,89 @@ fn hdr_rgb_bridge_keeps_codes_and_external_color_separate_from_probe() {
 }
 
 #[test]
-fn owned_planar_decode_keeps_real_odd_chroma_geometry() {
+fn native_decode_keeps_real_odd_chroma_geometry() {
+    use alloc::borrow::Cow;
+    use zenpixels::{ChromaSiting, FrameInfo, PlanarInfo, SignalInfo};
     let bytes = fixture_at(FrameDataType::Yuv420, 8, 3, 5);
     let limits = crate::Limits::default();
-    let pic = crate::decode(&bytes, &limits).unwrap();
-    assert_eq!(pic.plane_dims, [(5, 3), (2, 1), (2, 1)]);
-    assert_eq!(pic.plane(1).unwrap().row_as::<u16>(0).unwrap(), [85, 85]);
-    assert_eq!(pic.plane(2).unwrap().row_as::<u16>(0).unwrap(), [184, 184]);
-    assert!(matches!(
-        crate::decode_planar(&bytes, &limits, None),
-        Err(Error::Unsupported("odd-sized 4:2:0 planar output"))
-    ));
-    assert!(matches!(
-        crate::decode_video_planar(&bytes, &limits, None),
-        Err(Error::Unsupported("odd-sized 4:2:0 planar output"))
-    ));
+    let formats = crate::decode::plane_formats(FrameDataType::Yuv420, 8, SampleType::U8).unwrap();
+    let signal = PlanarInfo::new(Cow::Borrowed(&formats))
+        .with_crop_origin((2, 4))
+        .with_chroma_siting(ChromaSiting::TopLeft)
+        .with_matrix_coefficients(Some(zenpixels::MatrixCoefficients::BT2020_NCL))
+        .with_range_override(Some(zenpixels::SignalRange::Narrow));
+    let info = FrameInfo::new(5, 3, SignalInfo::Planar(signal));
+    let pics = [
+        crate::decode(&bytes, &limits, Some(&info)).unwrap(),
+        crate::decode_with_details(&bytes, &limits, Some(&info))
+            .unwrap()
+            .0,
+        crate::decode_video(&bytes, &limits, Some(&[info]))
+            .unwrap()
+            .pop()
+            .unwrap(),
+    ];
+    for pic in pics {
+        assert_eq!((pic.width(), pic.height()), (5, 3));
+        assert_eq!(pic.plane_dimensions(1), Some((2, 1)));
+        assert_eq!(pic.plane_dimensions(2), Some((2, 1)));
+        assert_eq!(pic.plane(1).unwrap().row(0), [85, 85]);
+        assert_eq!(pic.plane(2).unwrap().row(0), [184, 184]);
+        assert_eq!(
+            pic.matrix_coefficients(),
+            Some(zenpixels::MatrixCoefficients::BT2020_NCL)
+        );
+        assert_eq!(pic.range_override(), Some(zenpixels::SignalRange::Narrow));
+        assert_eq!(pic.chroma_siting(), ChromaSiting::TopLeft);
+        assert_eq!(pic.crop_origin(), (2, 4));
+        assert!(pic.frame_info().is_none());
+        assert!(pic.as_planar().is_none());
+        let cb = pic.plane(1).unwrap().row(0).as_ptr();
+        let planes = pic.into_planar().unwrap_err().into_planes();
+        assert_eq!(planes.len(), 3);
+        assert_eq!((planes[1].width(), planes[1].height()), (2, 1));
+        assert_eq!(planes[1].row(0).as_ptr(), cb);
+    }
+
+    let empty_chroma = fixture_at(FrameDataType::Yuv420, 8, 3, 1);
+    let pic = crate::decode(&empty_chroma, &limits, None).unwrap();
+    assert_eq!(pic.plane_dimensions(1), Some((0, 1)));
+    assert_eq!(pic.plane_dimensions(2), Some((0, 1)));
+    assert!(pic.plane(1).is_none());
+    assert!(pic.plane(2).is_none());
+    assert_eq!(pic.plane_format(1), Some(formats[1]));
+    assert_eq!(pic.plane_format(2), Some(formats[2]));
+    assert!(pic.plane_format(3).is_none());
+    assert!(pic.frame_info().is_none());
+    assert_eq!(pic.into_planes().len(), 1);
+}
+
+#[test]
+fn floor_chroma_keeps_external_hdr_without_a_shared_grid_declaration() {
+    use zenpixels::{Cicp, ColorOrigin, ContentLightLevel, HdrMetadata, PlanarInfo, SignalInfo};
+
+    let bytes = fixture_at(FrameDataType::Yuv420, 10, 3, 5);
+    let formats = crate::decode::plane_formats(FrameDataType::Yuv420, 10, SampleType::U16).unwrap();
+    let active = ColorSpace::BT2100_PQ;
+    let origin = ColorOrigin::from_cicp(Cicp::SRGB);
+    let hdr = HdrMetadata::new(Some(ContentLightLevel::new(1000, 350)), None);
+    let signal = PlanarInfo::new(Cow::Borrowed(&formats)).with_color(Some(Cow::Borrowed(&active)));
+    let info = FrameInfo::new(5, 3, SignalInfo::Planar(signal))
+        .with_hdr(hdr.clone())
+        .with_origin(Some(Cow::Borrowed(&origin)));
+    let limits = crate::Limits::default();
+    let tagged = crate::decode(&bytes, &limits, Some(&info)).unwrap();
+    let plain = crate::decode(&bytes, &limits, None).unwrap();
+    assert_eq!(tagged.color(), Some(&active));
+    assert_eq!(tagged.origin(), Some(&origin));
+    assert_eq!(tagged.hdr_ref(), Some(&hdr));
+    assert!(tagged.frame_info().is_none());
+    assert!(plain.color().is_none());
+    assert!(plain.hdr_ref().is_none());
+    for (tagged, plain) in tagged.planes().iter().zip(plain.planes()) {
+        assert_eq!(tagged.format().packing(), BitPacking::U10_LSB);
+        assert!(tagged.as_view().rows().eq(plain.as_view().rows()));
+    }
 }
 
 #[test]
@@ -1099,4 +1173,223 @@ fn animation_rejects_a_frame_count_the_header_cannot_store() {
         category(err),
         ResourceError::Limits(LimitKind::Frames).into()
     );
+}
+
+/// Intra frames of the given depth and height, each 4 pixels wide.
+fn intra_video(frames: &[(u32, u32)]) -> Vec<u8> {
+    let mut video = VideoHeader {
+        n_frames: frames.len() as u32,
+        intra_pos: (0..frames.len() as u32).collect(),
+        p_pos: vec![],
+    }
+    .to_bytes();
+    for (index, &(depth, height)) in frames.iter().enumerate() {
+        let image = fixture_at(FrameDataType::Rgb, depth, height, 4);
+        let (_, body) = VideoHeader::parse(&image).unwrap();
+        let (mut frame, payload) = FrameHeader::parse(body).unwrap();
+        frame.display_index = index as u32;
+        video.extend(frame.to_bytes());
+        video.extend_from_slice(payload);
+    }
+    video
+}
+
+/// Render every frame in display order, or stop at the first error.
+fn render_all(video: &[u8], limits: ResourceLimits) -> (Vec<u32>, Option<ErrorCategory>) {
+    let mut dec = CoolChicDecoderConfig
+        .job()
+        .with_limits(limits)
+        .animation_frame_decoder(Cow::Borrowed(video), &[])
+        .unwrap();
+    let mut shown = Vec::new();
+    loop {
+        match dec.render_next_frame(None) {
+            Ok(Some(frame)) => shown.push(frame.frame_index()),
+            Ok(None) => return (shown, None),
+            Err(error) => {
+                assert_eq!(error.error().codec(), Some("zencoolchic"));
+                return (shown, Some(category(error)));
+            }
+        }
+    }
+}
+
+#[test]
+fn animation_applies_the_rgb16_preference_to_a_later_rgb8_frame() {
+    let video = intra_video(&[(10, 3), (8, 3)]);
+    let render = |preferred: &[PixelFormat]| {
+        let mut dec = CoolChicDecoderConfig
+            .job()
+            .animation_frame_decoder(Cow::Borrowed(&video), preferred)
+            .unwrap();
+        let first = dec.render_next_frame(None).unwrap().unwrap();
+        assert_eq!(
+            first.pixels().format().layout().packing(),
+            BitPacking::U10_LSB
+        );
+        let second = dec.render_next_frame(None).unwrap().unwrap();
+        (
+            second.pixels().format().clone(),
+            second.pixels().as_contiguous_bytes().unwrap().to_vec(),
+        )
+    };
+    let (format, codes) = render(&[]);
+    assert_eq!(format, PixelFormat::RGB8_SRGB);
+    let (format, wide) = render(&[PixelFormat::RGB16_SRGB]);
+    assert_eq!(format, PixelFormat::RGB16_SRGB);
+    // An eight-bit code c is c * 257 in full-range sixteen-bit samples.
+    let expected: Vec<u8> = codes.iter().flat_map(|&c| [c, c]).collect();
+    assert_eq!(wide, expected);
+}
+
+#[test]
+fn planar_declaration_keeps_its_alpha_statement() {
+    use zenpixels::{PlanarInfo, SignalInfo};
+
+    // Even 4:4:4 uses a PlanarBuf and round-trips the complete declaration.
+    let bytes = fixture(FrameDataType::Yuv444, 8);
+    let formats = crate::decode::plane_formats(FrameDataType::Yuv444, 8, SampleType::U8).unwrap();
+    let signal =
+        PlanarInfo::new(Cow::Borrowed(&formats)).with_alpha_override(Some(AlphaMode::None));
+    let info = FrameInfo::new(4, 3, SignalInfo::Planar(signal));
+    let image = crate::decode(&bytes, &crate::Limits::default(), Some(&info)).unwrap();
+    let returned = image.frame_info().unwrap();
+    assert_eq!(
+        returned.planar_info().unwrap().alpha_override,
+        Some(AlphaMode::None)
+    );
+}
+
+#[test]
+fn animation_limits_apply_to_a_later_larger_frame() {
+    let grown = intra_video(&[(8, 3), (8, 400)]);
+    assert_eq!(
+        render_all(&grown, ResourceLimits::none()),
+        (vec![0, 1], None)
+    );
+    let first = first_header(&grown);
+    let memory = crate::decode::estimate_decode_bytes(&first, false, 2, 6).unwrap();
+    for (limits, kind) in [
+        (
+            ResourceLimits::none().with_max_memory(memory),
+            LimitKind::Memory,
+        ),
+        (
+            ResourceLimits::none().with_max_height(10),
+            LimitKind::Height,
+        ),
+    ] {
+        let expected = ResourceError::Limits(kind).into();
+        assert_eq!(render_all(&grown, limits), (vec![0], Some(expected)));
+    }
+}
+
+fn first_header(video: &[u8]) -> CoolChicHeader {
+    let (_, body) = VideoHeader::parse(video).unwrap();
+    let (_, payload) = FrameHeader::parse(body).unwrap();
+    CoolChicHeader::parse(payload).unwrap().0
+}
+
+#[test]
+fn large_frame_budget_uses_wide_arithmetic() {
+    let mut header = first_header(&fixture(FrameDataType::Rgb, 8));
+    header.img_size = [16383, 16383];
+    let decode = crate::decode::estimate_decode_bytes(&header, false, 1, 3).unwrap();
+    let encode = crate::decode::estimate_encode_bytes(&header, false, 1, 3).unwrap();
+    // Pin the 64-bit estimates on both architectures. The intermediate
+    // synthesis buffer sizes alone can exceed a 32-bit word.
+    assert_eq!(decode, 113_014_199_017);
+    assert_eq!(encode, 302_740_152_545);
+}
+
+#[test]
+fn animation_total_pixels_sums_frames_in_coding_order() {
+    let total = |max| ResourceLimits::none().with_max_total_pixels(max);
+    let exceeded = Some(ResourceError::Limits(LimitKind::TotalPixels).into());
+
+    // Frames of 12 and 20 pixels each fit a cap of 31. Their sum does not.
+    let pair = intra_video(&[(8, 3), (8, 5)]);
+    assert_eq!(render_all(&pair, total(32)), (vec![0, 1], None));
+    assert_eq!(render_all(&pair, total(31)), (vec![0], exceeded));
+
+    // Three 16x16 frames, coded I0 P2 B1. Reference reuse and the separate
+    // motion payloads add nothing to the 768-pixel sum.
+    let inter = video_fixture();
+    assert_eq!(render_all(&inter, total(768)), (vec![0, 1, 2], None));
+    // Display frame 1 is coded last, so it is the one over the cap.
+    assert_eq!(render_all(&inter, total(767)), (vec![0], exceeded));
+}
+
+#[test]
+fn animation_memory_counts_earlier_frames_at_their_own_size() {
+    let video = intra_video(&[(8, 3), (8, 400), (8, 300)]);
+    let header = first_header(&intra_video(&[(8, 300)]));
+    // The smaller last frame still shares memory with the 400-row frame.
+    let last = crate::decode::estimate_decode_bytes(&header, false, 1, 6).unwrap();
+    let retained = 12 * (4 * 3 + 4 * 400) + 6 * (4 * 400);
+    let dec = |limits| {
+        let mut dec = CoolChicDecoderConfig
+            .job()
+            .with_limits(limits)
+            .animation_frame_decoder(Cow::Borrowed(&video), &[])
+            .unwrap();
+        // Drive the first two frames without a cap, then check the third.
+        dec.dec.step(None, &mut || Ok(())).unwrap();
+        dec.dec.step(None, &mut || Ok(())).unwrap();
+        dec.check_next_frame().map_err(category)
+    };
+    let memory = |max| ResourceLimits::none().with_max_memory(max);
+    assert_eq!(dec(memory(last + retained)), Ok(()));
+    assert_eq!(
+        dec(memory(last + retained - 1)),
+        Err(ResourceError::Limits(LimitKind::Memory).into())
+    );
+}
+
+#[test]
+fn animation_memory_uses_the_larger_motion_network() {
+    use crate::unstable::{ModuleArch, TrainOptions, VideoOptions, encode_planar_video};
+    use zenpixels::{PlanarBuf, PlaneFormat, PlaneRole, RowAlign};
+    let formats = [PlaneRole::R, PlaneRole::G, PlaneRole::B]
+        .map(|role| PlaneFormat::new(role, SampleType::U8));
+    let frame = PlanarBuf::new_zeroed(16, 16, &formats, RowAlign::Tight).unwrap();
+    let video = encode_planar_video(
+        &[frame.as_view(), frame.as_view()],
+        &[0],
+        &[1],
+        &TrainOptions {
+            arch: 3,
+            n_itr: 2000,
+            rdoq: false,
+            ..Default::default()
+        },
+        &mut VideoOptions {
+            custom_motion: Some(ModuleArch {
+                layers_synthesis: Some("100-1-linear-relu,X-1-linear-none".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        &mut |_| {},
+    )
+    .unwrap()
+    .bitstream;
+    let mut dec = CoolChicDecoderConfig
+        .job()
+        .animation_frame_decoder(Cow::Borrowed(&video), &[])
+        .unwrap();
+    dec.dec.step(None, &mut || Ok(())).unwrap();
+    let (residue, motion) = dec.dec.next_headers().unwrap().unwrap();
+    let estimate = |h: &CoolChicHeader| {
+        crate::decode::estimate_decode_bytes(h, true, 1, 6).unwrap() + (12 + 6) * 256
+    };
+    let (residue, motion) = (estimate(&residue), estimate(&motion.unwrap()));
+    assert!(motion > residue);
+    dec.job.limits = ResourceLimits::none().with_max_memory(motion - 1);
+    assert_eq!(
+        category(dec.check_next_frame().unwrap_err()),
+        ResourceError::Limits(LimitKind::Memory).into()
+    );
+    dec.job.limits = ResourceLimits::none().with_max_memory(motion);
+    dec.check_next_frame().unwrap();
 }

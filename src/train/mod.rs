@@ -476,10 +476,8 @@ std::thread_local! {
 /// pool: the zencodec `Sequential`/`SingleThread` threading policy, honored as
 /// rayon-with-one-thread (identical bytes; decomposition is thread-count
 /// independent). Dropping restores the problem-sized pools.
-#[cfg(feature = "zencodec")]
 pub(crate) struct SequentialPool(());
 
-#[cfg(feature = "zencodec")]
 impl SequentialPool {
     pub(crate) fn install() -> Self {
         static P1: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
@@ -494,7 +492,6 @@ impl SequentialPool {
     }
 }
 
-#[cfg(feature = "zencodec")]
 impl Drop for SequentialPool {
     fn drop(&mut self) {
         POOL_OVERRIDE.with(|c| c.set(None));

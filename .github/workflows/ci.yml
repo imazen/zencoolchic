@@ -48,8 +48,12 @@ jobs:
       - run: cargo clippy --all-targets --features encoder -- -D warnings
       - run: cargo test --all-targets --features std
       - run: cargo test --lib --features encoder
-      - run: cargo clippy --all-targets --features oracle,zencodec -- -D warnings
-      - run: cargo test --release --features oracle,zencodec
+        env:
+          # The trainer runs much faster with optimization. The test profile
+          # retains debug assertions and overflow checks.
+          CARGO_PROFILE_TEST_OPT_LEVEL: '2'
+      - run: cargo clippy --all-targets --features oracle -- -D warnings
+      - run: cargo test --release --features oracle
 
   i686:
     name: Test (i686)
@@ -64,7 +68,7 @@ jobs:
         with:
           key: cross-i686
       - run: cross test --target i686-unknown-linux-gnu --lib --tests
-      - run: cross test --target i686-unknown-linux-gnu --release --lib --tests --features oracle,zencodec
+      - run: cross test --target i686-unknown-linux-gnu --release --lib --tests --features oracle
 
   no-std:
     name: no_std (wasm32)
@@ -76,8 +80,8 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --no-default-features
+      - run: cargo test --lib --no-default-features
       - run: cargo check --no-default-features --target wasm32-unknown-unknown
-      - run: cargo check --features zencodec --target wasm32-unknown-unknown
 
   msrv:
     name: MSRV (1.89)

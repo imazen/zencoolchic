@@ -1,9 +1,14 @@
 //! Bitstream → picture (upstream `coolchic/bitstream/decode.py` and
 //! `coolchic/bitstream/component/coolchic.py`, decode direction).
 
+use alloc::borrow::Cow;
 use alloc::vec;
 use alloc::vec::Vec;
-use zenpixels::{BufferError, FrameInfo, PlanarBuf, RowAlign, SampleType};
+use zenpixels::{
+    BitPacking, BufferError, ChromaSiting, ColorOrigin, ColorSpace, FrameInfo, HdrMetadata,
+    MatrixCoefficients, PlanarBuf, PlanarInfo, PlaneBuf, PlaneFormat, PlaneRole, RowAlign,
+    SampleType, SignalInfo, SignalRange,
+};
 
 use crate::arm::{self, FixedArm, FixedPointOptions, QuantArm};
 use crate::error::{Error, Result};
@@ -32,123 +37,218 @@ impl Default for Limits {
     }
 }
 
-/// A decoded picture.
-#[derive(Debug, Clone)]
-pub struct Picture {
-    pub width: u32,
-    pub height: u32,
-    pub bitdepth: u32,
-    pub data_type: FrameDataType,
-    /// One plane per channel, row-major. RGB / YUV 4:4:4: three full-size planes;
-    /// YUV 4:2:0: Y full size, U and V `ceil`-free half size (`floor(h/2) × floor(w/2)`,
-    /// upstream's `avg_pool2d`).
-    pub planes: Vec<Vec<u16>>,
-    pub plane_dims: Vec<(u32, u32)>,
+/// Owned native sample codes for one decoded frame.
+#[derive(Debug)]
+pub struct DecodedImage {
+    planes: ImagePlanes,
 }
 
-impl Picture {
-    /// Borrow one stored component as a native zenpixels plane without copying.
-    ///
-    /// Indices are R/G/B for RGB and Y/Cb/Cr for YUV. All samples use native-endian
-    /// `u16` words with the original codes right-aligned. Returns `None` for
-    /// missing, empty or invalid planes.
-    pub fn plane(&self, index: usize) -> Option<zenpixels::PlaneView<'_>> {
-        let formats = plane_formats(self.data_type, self.bitdepth, zenpixels::SampleType::U16)?;
-        let (width, height) = *self.plane_dims.get(index)?;
-        let samples = self.planes.get(index)?;
-        if u64::from(width) * u64::from(height) != samples.len() as u64 {
-            return None;
-        }
-        zenpixels::PlaneView::from_samples(samples, width, height, *formats.get(index)?).ok()
+#[derive(Debug)]
+enum ImagePlanes {
+    Planar(PlanarBuf),
+    Floor420 {
+        planes: Vec<PlaneBuf>,
+        declaration: Option<FrameInfo<'static>>,
+    },
+}
+
+impl DecodedImage {
+    /// Stored width in luma or RGB samples.
+    pub fn width(&self) -> u32 {
+        self.planes()[0].width()
     }
 
-    /// Borrow all three stored components as a native zenpixels planar image.
-    ///
-    /// Cool-chic carries component codes but no color profile, matrix or
-    /// video-range signal. Odd-sized 4:2:0 pictures store floor-sized chroma,
-    /// which zenpixels cannot describe as a full-frame 4:2:0 grid. Use
-    /// [`Self::plane`] or the stored samples and dimensions for those pictures.
-    pub fn as_planar_view(&self) -> Result<zenpixels::PlanarView<'_>> {
-        if self.data_type == FrameDataType::Yuv420
-            && (!self.width.is_multiple_of(2) || !self.height.is_multiple_of(2))
-        {
-            return Err(Error::Unsupported("odd-sized 4:2:0 planar view"));
-        }
-        let error = Error::InvalidArgument("invalid picture planes");
-        if self.planes.len() != 3 || self.plane_dims.len() != 3 {
-            return Err(error);
-        }
-        let planes = [
-            self.plane(0).ok_or_else(|| error.clone())?,
-            self.plane(1).ok_or_else(|| error.clone())?,
-            self.plane(2).ok_or_else(|| error.clone())?,
-        ];
-        zenpixels::PlanarView::new(self.width, self.height, &planes).map_err(|_| error)
+    /// Stored height in luma or RGB samples.
+    pub fn height(&self) -> u32 {
+        self.planes()[0].height()
     }
 
-    /// Borrow the decoded planes with an explicitly supplied out-of-band declaration.
-    ///
-    /// The declaration must match the stored dimensions, component roles,
-    /// packing and chroma grid. Color and HDR metadata are attached as
-    /// supplied, with no conversion or claim that they were in the stream.
-    pub fn as_planar_view_with_info<'a>(
-        &'a self,
-        info: &'a zenpixels::FrameInfo<'_>,
-    ) -> Result<zenpixels::PlanarView<'a>> {
-        let declaration = crate::pixel_info::planar_declaration(
-            info,
-            self.width,
-            self.height,
-            self.data_type,
-            self.bitdepth,
-        )?;
-        let view = self.as_planar_view()?;
-        let mut view = zenpixels::PlanarView::new_with_crop_origin(
-            self.width,
-            self.height,
-            declaration.crop_origin,
-            declaration.chroma_siting,
-            view.planes(),
-        )
-        .map_err(|_| Error::InvalidArgument("external planar geometry"))?;
-        if let Some(color) = declaration.color.as_deref() {
-            view = view.with_color_ref(color);
-        }
-        if let Some(matrix) = declaration.matrix_coefficients {
-            view = view.with_matrix_coefficients(matrix);
-        }
-        if let Some(range) = declaration.range_override {
-            view = view.with_range_override(range);
-        }
-        if let Some(origin) = info.origin.as_deref() {
-            view = view.with_origin(origin);
-        }
-        Ok(view.with_hdr_ref(&info.hdr))
+    /// Number of significant bits per component code.
+    pub fn bitdepth(&self) -> u32 {
+        let format = self.planes()[0].format();
+        u32::from(match format.packing() {
+            BitPacking::Lsb { bits } => bits.get(),
+            _ => format.sample().bits(),
+        })
     }
 
-    /// Interleaved 8-bit RGB, for 8-bit RGB pictures.
-    pub fn to_rgb8(&self) -> Option<Vec<u8>> {
-        if self.data_type != FrameDataType::Rgb || self.bitdepth != 8 {
-            return None;
-        }
-        let n = (self.width * self.height) as usize;
-        let mut out = Vec::with_capacity(3 * n);
-        for i in 0..n {
-            for p in &self.planes {
-                out.push(p[i] as u8);
+    /// Pixel layout carried by the frame header.
+    pub fn data_type(&self) -> FrameDataType {
+        match &self.planes {
+            ImagePlanes::Planar(planar) => {
+                if planar.planes()[0].format().role() == PlaneRole::R {
+                    FrameDataType::Rgb
+                } else if planar.planes()[1].format().subsampling_divisors() == (2, 2) {
+                    FrameDataType::Yuv420
+                } else {
+                    FrameDataType::Yuv444
+                }
             }
+            ImagePlanes::Floor420 { .. } => FrameDataType::Yuv420,
         }
-        Some(out)
+    }
+
+    /// Stored nonempty components in R/G/B or Y/Cb/Cr order.
+    pub fn planes(&self) -> &[PlaneBuf] {
+        match &self.planes {
+            ImagePlanes::Planar(planar) => planar.planes(),
+            ImagePlanes::Floor420 { planes, .. } => planes,
+        }
+    }
+
+    /// Borrow one stored component. Empty chroma components have no buffer.
+    pub fn plane(&self, index: usize) -> Option<&PlaneBuf> {
+        self.planes().get(index)
+    }
+
+    /// Stored component format, including components with no samples.
+    pub fn plane_format(&self, index: usize) -> Option<PlaneFormat> {
+        if let Some(plane) = self.plane(index) {
+            Some(plane.format())
+        } else if index < 3 {
+            let sample = self.planes()[0].format().sample();
+            plane_formats(FrameDataType::Yuv420, self.bitdepth(), sample)
+                .map(|formats| formats[index])
+        } else {
+            None
+        }
+    }
+
+    /// Stored component dimensions, including zero extents in odd 4:2:0.
+    pub fn plane_dimensions(&self, index: usize) -> Option<(u32, u32)> {
+        if let Some(plane) = self.plane(index) {
+            Some((plane.width(), plane.height()))
+        } else if index < 3 {
+            Some((self.width() / 2, self.height() / 2))
+        } else {
+            None
+        }
+    }
+
+    /// Borrow the complete zenpixels planar buffer when its grid is representable.
+    ///
+    /// Odd 4:2:0 stores floor-sized chroma. Access those samples through
+    /// [`Self::planes`] and their geometry through [`Self::plane_dimensions`].
+    pub fn as_planar(&self) -> Option<&PlanarBuf> {
+        match &self.planes {
+            ImagePlanes::Planar(planar) => Some(planar),
+            ImagePlanes::Floor420 { .. } => None,
+        }
+    }
+
+    /// Take ownership of the zenpixels planar buffer without moving any samples.
+    /// Returns the original image for floor-sized 4:2:0.
+    #[allow(clippy::result_large_err)]
+    pub fn into_planar(self) -> core::result::Result<PlanarBuf, Self> {
+        match self.planes {
+            ImagePlanes::Planar(planar) => Ok(planar),
+            _ => Err(self),
+        }
+    }
+
+    /// Take the stored nonempty components without copying samples.
+    ///
+    /// Read frame metadata and the dimensions of empty components before
+    /// consuming the image when they are needed alongside the planes.
+    pub fn into_planes(self) -> Vec<PlaneBuf> {
+        match self.planes {
+            ImagePlanes::Planar(planar) => planar.into_planes(),
+            ImagePlanes::Floor420 { planes, .. } => planes,
+        }
+    }
+
+    /// Describe the image as a complete zenpixels frame.
+    ///
+    /// Returns `None` for odd 4:2:0 because the shared declaration implies
+    /// ceil-sized chroma. Read the actual geometry and color through the
+    /// component and color accessors.
+    pub fn frame_info(&self) -> Option<FrameInfo<'_>> {
+        let planar = self.as_planar()?;
+        let formats = planar.planes().iter().map(PlaneBuf::format).collect();
+        let signal = PlanarInfo::new(Cow::Owned(formats))
+            .with_crop_origin(planar.crop_origin())
+            .with_chroma_siting(planar.chroma_siting())
+            .with_color(planar.color().map(Cow::Borrowed))
+            .with_matrix_coefficients(planar.matrix_coefficients())
+            .with_range_override(planar.range_override())
+            .with_alpha_override(planar.alpha_override());
+        Some(
+            FrameInfo::new(self.width(), self.height(), SignalInfo::Planar(signal))
+                .with_hdr(planar.hdr())
+                .with_origin(planar.origin().map(Cow::Borrowed)),
+        )
+    }
+
+    fn odd_declaration(&self) -> Option<&FrameInfo<'static>> {
+        match &self.planes {
+            ImagePlanes::Floor420 { declaration, .. } => declaration.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn odd_planar_info(&self) -> Option<&PlanarInfo<'_>> {
+        self.odd_declaration()?.planar_info()
+    }
+
+    /// Active color interpretation from an external declaration, when supplied.
+    pub fn color(&self) -> Option<&ColorSpace> {
+        self.as_planar()
+            .and_then(PlanarBuf::color)
+            .or_else(|| self.odd_planar_info()?.color.as_deref())
+    }
+
+    /// External HDR metadata, when nonempty.
+    pub fn hdr_ref(&self) -> Option<&HdrMetadata> {
+        self.as_planar().and_then(PlanarBuf::hdr_ref).or_else(|| {
+            self.odd_declaration()
+                .map(|info| &info.hdr)
+                .filter(|hdr| !hdr.is_empty())
+        })
+    }
+
+    /// External provenance of the source color description.
+    pub fn origin(&self) -> Option<&ColorOrigin> {
+        self.as_planar()
+            .and_then(PlanarBuf::origin)
+            .or_else(|| self.odd_declaration()?.origin.as_deref())
+    }
+
+    /// External matrix coefficients, when supplied.
+    pub fn matrix_coefficients(&self) -> Option<MatrixCoefficients> {
+        self.as_planar()
+            .and_then(PlanarBuf::matrix_coefficients)
+            .or_else(|| self.odd_planar_info()?.matrix_coefficients)
+    }
+
+    /// Explicit signal range override, when supplied.
+    pub fn range_override(&self) -> Option<SignalRange> {
+        self.as_planar()
+            .and_then(PlanarBuf::range_override)
+            .or_else(|| self.odd_planar_info()?.range_override)
+    }
+
+    /// Absolute luma crop origin declared for the stored image.
+    pub fn crop_origin(&self) -> (u32, u32) {
+        self.as_planar()
+            .map(PlanarBuf::crop_origin)
+            .or_else(|| self.odd_planar_info().map(|info| info.crop_origin))
+            .unwrap_or((0, 0))
+    }
+
+    /// External chroma siting, or unknown when undeclared.
+    pub fn chroma_siting(&self) -> ChromaSiting {
+        self.as_planar()
+            .map(PlanarBuf::chroma_siting)
+            .or_else(|| self.odd_planar_info().map(|info| info.chroma_siting))
+            .unwrap_or(ChromaSiting::Unknown)
     }
 }
 
 pub(crate) fn plane_formats(
     data_type: FrameDataType,
     bitdepth: u32,
-    sample: zenpixels::SampleType,
-) -> Option<[zenpixels::PlaneFormat; 3]> {
-    use zenpixels::{BitPacking, PlaneFormat, PlaneRole, SampleType};
-
+    sample: SampleType,
+) -> Option<[PlaneFormat; 3]> {
     let packing = match (sample, bitdepth) {
         (SampleType::U8, 8) | (SampleType::U16, 16) => BitPacking::Full,
         (SampleType::U16, 8..=15) => BitPacking::lsb(bitdepth as u8)?,
@@ -791,12 +891,10 @@ impl DecodedFrame {
 
     /// The reconstruction at its stored resolution — the same samples upstream
     /// evaluates PSNR on (for 4:2:0, luma plus half-resolution chroma).
-    #[cfg_attr(not(feature = "encoder"), allow(dead_code))]
     pub(crate) fn stored_planes(&self) -> &[Vec<f32>] {
         &self.planes
     }
 
-    #[cfg(feature = "zencodec")]
     pub(crate) fn rgb_geometry(&self) -> Result<(u32, u32, u32)> {
         if self.data_type != FrameDataType::Rgb {
             return Err(Error::Unsupported(
@@ -848,76 +946,89 @@ pub(crate) fn planes_to_444(
     }
 }
 
-impl DecodedFrame {
-    /// Integer samples (`round(x · (2^b - 1))`), one plane per channel.
-    pub(crate) fn to_picture(&self) -> Picture {
-        let max = ((1u32 << self.bitdepth) - 1) as f32;
-        Picture {
-            width: self.plane_dims[0].0,
-            height: self.plane_dims[0].1,
-            bitdepth: self.bitdepth,
-            data_type: self.data_type,
-            planes: self
-                .planes
-                .iter()
-                .map(|p| p.iter().map(|&v| sample_code(v, max)).collect())
-                .collect(),
-            plane_dims: self.plane_dims.clone(),
+fn buffer_error(err: BufferError) -> Error {
+    match err {
+        BufferError::AllocationFailed => Error::LimitExceeded("memory"),
+        _ => Error::InvalidArgument("planar output geometry"),
+    }
+}
+
+fn store_codes(destination: &mut PlaneBuf, source: &[f32], max: f32) {
+    let width = destination.width() as usize;
+    let wide = destination.format().sample() == SampleType::U16;
+    for (y, source) in source.chunks_exact(width).enumerate() {
+        let target = destination.row_mut(y as u32);
+        if wide {
+            for (word, &value) in target.as_chunks_mut::<2>().0.iter_mut().zip(source) {
+                *word = sample_code(value, max).to_ne_bytes();
+            }
+        } else {
+            for (byte, &value) in target.iter_mut().zip(source) {
+                *byte = sample_code(value, max) as u8;
+            }
         }
     }
 }
 
 impl DecodedFrame {
-    fn into_planar(self, info: Option<&FrameInfo<'_>>) -> Result<PlanarBuf> {
+    fn into_image(self, info: Option<&FrameInfo<'_>>) -> Result<DecodedImage> {
         let (width, height) = self.plane_dims[0];
-        if self.data_type == FrameDataType::Yuv420
-            && (!width.is_multiple_of(2) || !height.is_multiple_of(2))
-        {
-            return Err(Error::Unsupported("odd-sized 4:2:0 planar output"));
-        }
-        let declaration = info
-            .map(|info| {
-                crate::pixel_info::planar_declaration(
-                    info,
-                    width,
-                    height,
-                    self.data_type,
-                    self.bitdepth,
-                )
-            })
-            .transpose()?;
+        // The optional declaration was validated against the frame header
+        // before decoding this frame's payload.
+        let declaration = info.and_then(FrameInfo::planar_info);
         let storage = native_sample_type(self.bitdepth);
         let formats = plane_formats(self.data_type, self.bitdepth, storage)
             .ok_or(Error::Invalid("decoded plane formats"))?;
+        let max = ((1u32 << self.bitdepth) - 1) as f32;
+        if self.data_type == FrameDataType::Yuv420
+            && (!width.is_multiple_of(2) || !height.is_multiple_of(2))
+        {
+            let mut planes = Vec::new();
+            planes
+                .try_reserve_exact(formats.len())
+                .map_err(|_| Error::LimitExceeded("memory"))?;
+            for ((format, (w, h)), source) in
+                formats.into_iter().zip(self.plane_dims).zip(self.planes)
+            {
+                if w != 0 && h != 0 {
+                    let mut plane =
+                        PlaneBuf::new(w, h, format).map_err(|err| buffer_error(*err.error()))?;
+                    store_codes(&mut plane, &source, max);
+                    planes.push(plane);
+                }
+            }
+            let declaration = info.zip(declaration).map(|(info, d)| {
+                let signal = PlanarInfo::new(Cow::Owned(formats.to_vec()))
+                    .with_crop_origin(d.crop_origin)
+                    .with_chroma_siting(d.chroma_siting)
+                    .with_color(d.color.as_deref().cloned().map(Cow::Owned))
+                    .with_matrix_coefficients(d.matrix_coefficients)
+                    .with_range_override(d.range_override)
+                    .with_alpha_override(d.alpha_override);
+                FrameInfo::new(width, height, SignalInfo::Planar(signal))
+                    .with_hdr(info.hdr.clone())
+                    .with_origin(info.origin.as_deref().cloned().map(Cow::Owned))
+            });
+            return Ok(DecodedImage {
+                planes: ImagePlanes::Floor420 {
+                    planes,
+                    declaration,
+                },
+            });
+        }
         let origin = declaration.map_or((0, 0), |d| d.crop_origin);
         let mut pixels =
             PlanarBuf::new_zeroed_with_origin(width, height, origin, &formats, RowAlign::Tight)
-                .map_err(|err| match err.error() {
-                    BufferError::AllocationFailed => Error::LimitExceeded("memory"),
-                    _ => Error::InvalidArgument("planar output geometry"),
-                })?;
-        let max = ((1u32 << self.bitdepth) - 1) as f32;
+                .map_err(|err| buffer_error(*err.error()))?;
         for (destination, source) in pixels.planes_mut().iter_mut().zip(self.planes) {
-            let width = destination.width() as usize;
-            for (y, source) in source.chunks_exact(width).enumerate() {
-                let target = destination.row_mut(y as u32);
-                if storage == SampleType::U8 {
-                    for (byte, &value) in target.iter_mut().zip(source) {
-                        *byte = sample_code(value, max) as u8;
-                    }
-                } else {
-                    for (word, &value) in target.as_chunks_mut::<2>().0.iter_mut().zip(source) {
-                        *word = sample_code(value, max).to_ne_bytes();
-                    }
-                }
-            }
+            store_codes(destination, &source, max);
         }
         if let (Some(info), Some(d)) = (info, declaration) {
             pixels = pixels
                 .with_chroma_siting(d.chroma_siting)
                 .with_hdr(info.hdr.clone());
-            if let Some(color) = &d.color {
-                pixels = pixels.with_color(color.as_ref().clone());
+            if let Some(color) = d.color.as_deref() {
+                pixels = pixels.with_color(color.clone());
             }
             if let Some(matrix) = d.matrix_coefficients {
                 pixels = pixels.with_matrix_coefficients(matrix);
@@ -925,11 +1036,16 @@ impl DecodedFrame {
             if let Some(range) = d.range_override {
                 pixels = pixels.with_range_override(range);
             }
-            if let Some(origin) = &info.origin {
-                pixels = pixels.with_origin(origin.as_ref().clone());
+            if let Some(alpha) = d.alpha_override {
+                pixels = pixels.with_alpha_override(alpha);
+            }
+            if let Some(origin) = info.origin.as_deref() {
+                pixels = pixels.with_origin(origin.clone());
             }
         }
-        Ok(pixels)
+        Ok(DecodedImage {
+            planes: ImagePlanes::Planar(pixels),
+        })
     }
 }
 
@@ -961,24 +1077,19 @@ pub(crate) fn finish_frame(decoded: &Planes, fh: &FrameHeader) -> Result<Decoded
     let max = ((1u32 << fh.bitdepth) - 1) as f32;
     let (h, w) = (decoded.h, decoded.w);
     let n = h * w;
-    // round((2^b - 1) · x) / (2^b - 1) on the frame
-    let mut img: Vec<f32> = decoded.data[..3 * n]
-        .iter()
-        .map(|&v| quantize(v, max))
-        .collect();
+    let img = &decoded.data[..3 * n];
+    let first_quantization = |v| quantize(v, max);
+    let stored = |v| quantize(first_quantization(v).clamp(0.0, 1.0), max);
 
-    let (planes_f, dims): (Vec<Vec<f32>>, Vec<(u32, u32)>) = match fh.frame_data_type {
-        FrameDataType::Rgb | FrameDataType::Yuv444 => {
-            for v in &mut img {
-                *v = v.clamp(0.0, 1.0);
-            }
-            (
-                (0..3).map(|c| img[c * n..(c + 1) * n].to_vec()).collect(),
-                vec![(w as u32, h as u32); 3],
-            )
-        }
+    let (planes, dims): (Vec<Vec<f32>>, Vec<(u32, u32)>) = match fh.frame_data_type {
+        FrameDataType::Rgb | FrameDataType::Yuv444 => (
+            img.chunks_exact(n)
+                .map(|channel| channel.iter().copied().map(stored).collect())
+                .collect(),
+            vec![(w as u32, h as u32); 3],
+        ),
         FrameDataType::Yuv420 => {
-            let y: Vec<f32> = img[..n].iter().map(|v| v.clamp(0.0, 1.0)).collect();
+            let y: Vec<f32> = img[..n].iter().copied().map(stored).collect();
             let (ch, cw) = (h / 2, w / 2);
             let mut planes = vec![y];
             for c in 1..3 {
@@ -986,11 +1097,11 @@ pub(crate) fn finish_frame(decoded: &Planes, fh: &FrameHeader) -> Result<Decoded
                 let mut d = vec![0.0f32; ch * cw];
                 for yy in 0..ch {
                     for xx in 0..cw {
-                        let s = src[2 * yy * w + 2 * xx]
-                            + src[2 * yy * w + 2 * xx + 1]
-                            + src[(2 * yy + 1) * w + 2 * xx]
-                            + src[(2 * yy + 1) * w + 2 * xx + 1];
-                        d[yy * cw + xx] = (s / 4.0).clamp(0.0, 1.0);
+                        let s = first_quantization(src[2 * yy * w + 2 * xx])
+                            + first_quantization(src[2 * yy * w + 2 * xx + 1])
+                            + first_quantization(src[(2 * yy + 1) * w + 2 * xx])
+                            + first_quantization(src[(2 * yy + 1) * w + 2 * xx + 1]);
+                        d[yy * cw + xx] = quantize((s / 4.0).clamp(0.0, 1.0), max);
                     }
                 }
                 planes.push(d);
@@ -1006,11 +1117,6 @@ pub(crate) fn finish_frame(decoded: &Planes, fh: &FrameHeader) -> Result<Decoded
         }
         FrameDataType::Flow => return Err(Error::Unsupported("flow frames")),
     };
-    // Second quantization pass onto the bitdepth grid.
-    let planes: Vec<Vec<f32>> = planes_f
-        .into_iter()
-        .map(|p| p.into_iter().map(|v| quantize(v, max)).collect())
-        .collect();
     Ok(DecodedFrame {
         planes,
         plane_dims: dims,
@@ -1032,6 +1138,12 @@ pub(crate) fn decode_inter<'a>(
 ) -> Result<(DecodedFrame, FrameAux, &'a [u8])> {
     // Residue first, then motion, in stream order.
     let (residue, r_grids, r_hyper, rest) = decode_coolchic(data, limits, check)?;
+    // Callers budget for the residue size, so check the motion size before
+    // decoding its payload.
+    let (motion_header, _) = CoolChicHeader::parse(rest)?;
+    if motion_header.img_size.map(|v| v as usize) != [residue.h, residue.w] {
+        return Err(Error::Invalid("reference/residue/motion size mismatch"));
+    }
     let (motion, m_grids, m_hyper, rest) = decode_coolchic(rest, limits, check)?;
 
     let mut refs = Vec::with_capacity(index_references.len());
@@ -1130,50 +1242,35 @@ pub(crate) fn decode_inter<'a>(
     Ok((frame, aux, rest))
 }
 
-/// Decodes the first frame of a Cool-chic bitstream (an image).
-pub fn decode(data: &[u8], limits: &Limits) -> Result<Picture> {
-    decode_still(data, limits, &mut || Ok(())).map(|frame| frame.to_picture())
+/// Decode a single-frame Cool-chic bitstream into owned zenpixels samples.
+pub fn decode(data: &[u8], limits: &Limits, info: Option<&FrameInfo<'_>>) -> Result<DecodedImage> {
+    let (frames, _) = decode_video_inner(
+        data,
+        limits,
+        true,
+        false,
+        info.map(core::slice::from_ref),
+        &mut || Ok(()),
+    )?;
+    frames
+        .into_iter()
+        .next()
+        .ok_or(Error::Invalid("no frames"))?
+        .into_image(info)
 }
 
-/// Decodes every frame of a Cool-chic bitstream, in display order (upstream
-/// `decode_video`). `limits.max_frames` caps the number of frames read.
-pub fn decode_video(data: &[u8], limits: &Limits) -> Result<Vec<Picture>> {
-    decode_video_inner(data, limits, false, false, &mut || Ok(()))
-        .map(|(frames, _)| frames.iter().map(DecodedFrame::to_picture).collect())
-}
-
-/// Decode a still image directly into owned planar samples.
-///
-/// Eight-bit codes use U8. Higher precisions use right-aligned U16. Supply an
-/// external declaration to attach color and HDR metadata. For odd-sized 4:2:0,
-/// use [`decode`] and [`Picture::plane`] to access the stored floor-sized chroma.
-pub fn decode_planar(
-    data: &[u8],
-    limits: &Limits,
-    info: Option<&FrameInfo<'_>>,
-) -> Result<PlanarBuf> {
-    decode_still(data, limits, &mut || Ok(()))?.into_planar(info)
-}
-
-/// Decode a video into owned planar frames in display order.
-///
-/// Supply one external declaration per frame when color metadata is available.
-/// Streams containing odd-sized 4:2:0 require [`decode_video`] for the stored geometry.
-pub fn decode_video_planar(
+/// Decode every frame into owned zenpixels samples in display order.
+/// Supply one declaration per display frame to attach external color facts.
+pub fn decode_video(
     data: &[u8],
     limits: &Limits,
     infos: Option<&[FrameInfo<'_>]>,
-) -> Result<Vec<PlanarBuf>> {
-    let mut dec = VideoDecoder::new(data, limits, false, false)?;
-    if infos.is_some_and(|infos| infos.len() != dec.frames.len()) {
-        return Err(Error::InvalidArgument("external frame declaration count"));
-    }
-    while dec.step(&mut || Ok(()))? {}
-    let (frames, _) = dec.finish()?;
+) -> Result<Vec<DecodedImage>> {
+    let (frames, _) = decode_video_inner(data, limits, false, false, infos, &mut || Ok(()))?;
     frames
         .into_iter()
         .enumerate()
-        .map(|(i, frame)| frame.into_planar(infos.map(|infos| &infos[i])))
+        .map(|(i, frame)| frame.into_image(infos.map(|infos| &infos[i])))
         .collect()
 }
 
@@ -1182,21 +1279,28 @@ pub(crate) fn decode_still(
     limits: &Limits,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<DecodedFrame> {
-    let (frames, _) = decode_video_inner(data, limits, true, false, check)?;
+    let (frames, _) = decode_video_inner(data, limits, true, false, None, check)?;
     frames.into_iter().next().ok_or(Error::Invalid("no frames"))
 }
 
-/// Like [`decode`], also returning the decoded latents and the unquantized synthesis output.
-pub fn decode_with_details(data: &[u8], limits: &Limits) -> Result<(Picture, DecodeDetails)> {
-    decode_inner(data, limits, &mut || Ok(()))
-}
-
-fn decode_inner(
+/// Like [`decode`], also returning the decoded latents and unquantized synthesis output.
+pub fn decode_with_details(
     data: &[u8],
     limits: &Limits,
-    check: &mut dyn FnMut() -> Result<()>,
-) -> Result<(Picture, DecodeDetails)> {
-    let (frames, aux) = decode_video_inner(data, limits, true, true, check)?;
+    info: Option<&FrameInfo<'_>>,
+) -> Result<(DecodedImage, DecodeDetails)> {
+    let (frames, aux) = decode_video_inner(
+        data,
+        limits,
+        true,
+        true,
+        info.map(core::slice::from_ref),
+        &mut || Ok(()),
+    )?;
+    let frame = frames
+        .into_iter()
+        .next()
+        .ok_or(Error::Invalid("no frames"))?;
     let aux = aux.into_iter().next().ok_or(Error::Invalid("no frames"))?;
     let latents = DecodeDetails {
         grids: aux
@@ -1209,19 +1313,19 @@ fn decode_inner(
         raw_channels: aux.residue.raw.c,
         raw: aux.residue.raw.data,
     };
-    Ok((frames[0].to_picture(), latents))
+    Ok((frame.into_image(info)?, latents))
 }
 
 /// Incremental video decoder (upstream `decode_video` + `decode_frame`): the
 /// header and coding structure are parsed at construction and each [`step`]
 /// decodes one frame in coding order. Frames are stored display-indexed — they
-/// double as P/B references — so a caller may pull display-order frames as they
-/// become available via [`pull_display`]. `D` is the stream carrier: a slice for
+/// double as P/B references — so a caller may read display-order frames as they
+/// become available via [`frame`]. `D` is the stream carrier: a slice for
 /// borrowed input, an owned `Vec<u8>` for a self-contained (e.g. `'static`)
 /// decoder.
 ///
 /// [`step`]: Self::step
-/// [`pull_display`]: Self::pull_display
+/// [`frame`]: Self::frame
 pub(crate) struct VideoDecoder<D> {
     data: D,
     /// Offset into `data` of the next frame header.
@@ -1274,19 +1378,49 @@ impl<D: AsRef<[u8]>> VideoDecoder<D> {
     }
 
     /// Total declared frames.
-    #[cfg(feature = "zencodec")]
     pub(crate) fn n_frames(&self) -> usize {
         self.frames.len()
     }
 
     /// The decoded frame at a display index, once its coding pass has run.
-    #[cfg(feature = "zencodec")]
     pub(crate) fn frame(&self, display: usize) -> Option<&DecodedFrame> {
         self.frames.get(display).and_then(|f| f.as_ref())
     }
 
+    /// Residue and, for inter frames, motion payload headers of the next frame in
+    /// coding order, without decoding either payload.
+    pub(crate) fn next_headers(&self) -> Result<Option<(CoolChicHeader, Option<CoolChicHeader>)>> {
+        if self.pos >= self.structure.len() {
+            return Ok(None);
+        }
+        let (frame, payload) = FrameHeader::parse(&self.data.as_ref()[self.rest..])?;
+        let (residue, rest) = CoolChicHeader::parse(payload)?;
+        if frame.frame_type == FrameType::I {
+            return Ok(Some((residue, None)));
+        }
+        let motion = rest
+            .get(residue.nn_n_bytes as usize..)
+            .and_then(|rest| rest.get(residue.n_bytes_latent as usize..))
+            .ok_or(Error::Truncated("cool-chic payload"))?;
+        let (motion, _) = CoolChicHeader::parse(motion)?;
+        Ok(Some((residue, Some(motion))))
+    }
+
+    /// Luma or RGB pixel counts of the frames decoded so far. Each frame appears
+    /// once, however many later frames reference it.
+    pub(crate) fn decoded_pixels(&self) -> impl Iterator<Item = u64> + '_ {
+        self.frames.iter().flatten().map(|frame| {
+            let (width, height) = frame.plane_dims[0];
+            u64::from(width) * u64::from(height)
+        })
+    }
+
     /// Decodes the next frame in coding order; `false` once all are decoded.
-    pub(crate) fn step(&mut self, check: &mut dyn FnMut() -> Result<()>) -> Result<bool> {
+    pub(crate) fn step(
+        &mut self,
+        infos: Option<&[FrameInfo<'_>]>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<bool> {
         let Some(sf) = self.structure.get(self.pos) else {
             return Ok(false);
         };
@@ -1310,6 +1444,17 @@ impl<D: AsRef<[u8]>> VideoDecoder<D> {
             ));
         }
         let display = sf.display_order as usize;
+        if let Some(infos) = infos {
+            let (header, _) = CoolChicHeader::parse(r)?;
+            let [h, w] = header.img_size;
+            crate::pixel_info::planar_declaration(
+                &infos[display],
+                w,
+                h,
+                fh.frame_data_type,
+                fh.bitdepth,
+            )?;
+        }
         match fh.frame_type {
             FrameType::I => {
                 let (raw, grids, hyper, r) =
@@ -1347,22 +1492,6 @@ impl<D: AsRef<[u8]>> VideoDecoder<D> {
         Ok(true)
     }
 
-    /// Decodes coding-order frames until the frame at display index `display`
-    /// is available; `false` when the stream ends with it uncoded.
-    #[cfg(feature = "zencodec")]
-    pub(crate) fn pull_display(
-        &mut self,
-        display: usize,
-        check: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<bool> {
-        while self.pos < self.structure.len()
-            && self.frames.get(display).is_some_and(|f| f.is_none())
-        {
-            self.step(check)?;
-        }
-        Ok(self.frame(display).is_some())
-    }
-
     /// Consumes the decoder once fully stepped, returning display-order frames
     /// and (when collected) per-frame internals.
     fn finish(self) -> Result<(Vec<DecodedFrame>, Vec<FrameAux>)> {
@@ -1381,18 +1510,33 @@ impl<D: AsRef<[u8]>> VideoDecoder<D> {
     }
 }
 
+/// Largest set of synthesis activations, including padding and residual storage.
+fn synthesis_samples(shape: &Shapes, image: [u32; 2]) -> u64 {
+    let [height, width] = image.map(u64::from);
+    shape
+        .syn_layers
+        .iter()
+        .map(|&(input, output, kernel)| {
+            let p = ((kernel - 1) / 2) as u64;
+            input as u64 * (height + 2 * p + 4) * (width + 2 * p + 4)
+                + 2 * output as u64 * height * width
+        })
+        .max()
+        .unwrap_or(0)
+        + 3 * shape.syn_out as u64 * height * width
+}
+
 /// Upper-bound working-set estimate (bytes) for decoding a stream whose first
 /// Cool-chic payload is `h` — the zencodec bridge's pre-flight
 /// `max_memory_bytes` check. Every decoder allocation is enumerated: quantized
 /// and float network parameters, i64 latent grids with their padded ARM/IFCE
 /// contexts, upsampling/synthesis conv buffers, the stored reconstruction,
 /// decoded references kept for later frames (`n_frames` worth of stored
-/// planes), the integer picture and the interleaved output canvas (`bpp`
+/// planes), an allowance for integer samples and the interleaved output canvas (`bpp`
 /// bytes per pixel). `inter` doubles the payload terms for the residue+motion
 /// pair and adds reference/compositing buffers. Transients are padded, so the
 /// estimate over-counts the true peak: a passing decode is known to fit, while
 /// a rejected one may merely have been near its budget — the safe direction.
-#[cfg(feature = "zencodec")]
 pub(crate) fn estimate_decode_bytes(
     h: &CoolChicHeader,
     inter: bool,
@@ -1401,8 +1545,8 @@ pub(crate) fn estimate_decode_bytes(
 ) -> Result<u64> {
     let a = arch(h)?;
     let s = shapes(h, &a)?;
-    let (ih, iw) = (h.img_size[0] as usize, h.img_size[1] as usize);
-    let px = ih as u64 * iw as u64;
+    let [height, width] = h.img_size.map(u64::from);
+    let px = height * width;
     // Quantized i64 + fixed-point + float parameters plus decode-order scratch.
     let params: u64 = plan(&s).tensors.iter().map(|t| t.2 as u64).sum();
     // Retained i64 latent grids; the largest per-grid padded ARM window plus
@@ -1413,8 +1557,9 @@ pub(crate) fn estimate_decode_bytes(
         .iter()
         .enumerate()
         .map(|(i, &(gh, gw))| {
-            let p = latent::PAD;
-            ((gh + 2 * p) * (gw + 2 * p) + 2 * gh * gw * (a.input_features_ifce[i].max(1))) as u64
+            let p = latent::PAD as u64;
+            let (gh, gw) = (gh as u64, gw as u64);
+            (gh + 2 * p) * (gw + 2 * p) + 2 * gh * gw * a.input_features_ifce[i].max(1) as u64
         })
         .max()
         .unwrap_or(0);
@@ -1428,20 +1573,9 @@ pub(crate) fn estimate_decode_bytes(
         .map(|(&(h, w), _)| (h * w) as u64)
         .sum();
     let syn_in = a.input_feature_synthesis as u64 * px;
-    // Largest synthesis layer: replicate-padded inputs + output planes + the
-    // retained residual/clone source, plus stabiliser and output transform.
-    let conv = s
-        .syn_layers
-        .iter()
-        .map(|&(ci, co, k)| {
-            let p = (k - 1) / 2;
-            (ci * (ih + 2 * p + 4) * (iw + 2 * p + 4) + 2 * co * ih * iw) as u64
-        })
-        .max()
-        .unwrap_or(0)
-        + 3 * s.syn_out as u64 * px;
+    let conv = synthesis_samples(&s, h.img_size);
     // One payload: network build, latent decode, synthesis, the raw float
-    // output, the stored frame planes and the integer picture.
+    // output, the stored frame planes and the output packing workspace.
     let payload = 40 * params + 8 * (grids + ctx) + 4 * (nonhyper + 2 * syn_in + conv + 12 * px);
     // A P/B frame decodes a second (motion) payload and holds 4:4:4 references
     // while compositing; the bound assumes the motion net is payload-sized.
@@ -1461,7 +1595,7 @@ pub(crate) fn estimate_decode_bytes(
 /// working copies RDOQ keeps, and the decoded reference frames an inter
 /// encode retains. Like [`estimate_decode_bytes`] it pads transients upward,
 /// so a passing encode is known to fit.
-#[cfg(all(feature = "zencodec", feature = "encoder"))]
+#[cfg(feature = "encoder")]
 pub(crate) fn estimate_encode_bytes(
     h: &CoolChicHeader,
     inter: bool,
@@ -1502,17 +1636,7 @@ pub(crate) fn estimate_encode_bytes(
     // forward+backward activations (~3× the decode conv set), and the
     // quantized candidates RDOQ evaluates (another decode payload).
     let syn_in = a.input_feature_synthesis as u64 * px;
-    let conv = s
-        .syn_layers
-        .iter()
-        .map(|&(ci, co, k)| {
-            let p = (k - 1) / 2;
-            (ci * (h.img_size[0] as usize + 2 * p + 4) * (h.img_size[1] as usize + 2 * p + 4)
-                + 2 * co * h.img_size[0] as usize * h.img_size[1] as usize) as u64
-        })
-        .max()
-        .unwrap_or(0)
-        + 3 * s.syn_out as u64 * px;
+    let conv = synthesis_samples(&s, h.img_size);
     let trainer = 4 * 4 * params
         + 4 * soap_d2
         + 48 * d_max * d_max
@@ -1531,11 +1655,15 @@ fn decode_video_inner(
     limits: &Limits,
     single_frame: bool,
     collect_aux: bool,
+    infos: Option<&[FrameInfo<'_>]>,
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<(Vec<DecodedFrame>, Vec<FrameAux>)> {
     check()?;
     let mut dec = VideoDecoder::new(data, limits, single_frame, collect_aux)?;
-    while dec.step(check)? {}
+    if infos.is_some_and(|infos| infos.len() != dec.frames.len()) {
+        return Err(Error::InvalidArgument("external frame declaration count"));
+    }
+    while dec.step(infos, check)? {}
     dec.finish()
 }
 
@@ -1552,16 +1680,70 @@ mod stream_variants {
     /// a format variant upstream's encoder never emits but its decoder accepts.
     const EVENK_BILINEAR: &[u8] = include_bytes!("../fuzz/seeds/evenk64_bilinear_debug.cool");
 
-    fn fnv_planes(p: &Picture) -> u64 {
-        let mut h = 0xcbf2_9ce4_8422_2325u64;
-        for pl in &p.planes {
-            for &v in pl {
-                for b in v.to_le_bytes() {
-                    h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+    fn fnv_planes(p: &DecodedImage) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for plane in p.planes() {
+            for row in plane.as_view().rows() {
+                for &code in row {
+                    for b in u16::from(code).to_le_bytes() {
+                        hash = (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+                    }
                 }
             }
         }
-        h
+        hash
+    }
+
+    #[test]
+    fn odd_chroma_keeps_typed_codes_and_zero_extent() {
+        let frame = DecodedFrame {
+            planes: vec![
+                (0u16..15).map(|i| f32::from(i) * 73.0 / 1023.0).collect(),
+                vec![0.0, 1.0],
+                vec![256.0 / 1023.0, 257.0 / 1023.0],
+            ],
+            plane_dims: vec![(5, 3), (2, 1), (2, 1)],
+            bitdepth: 10,
+            data_type: FrameDataType::Yuv420,
+        };
+        let image = frame.into_image(None).unwrap();
+        for (i, role) in [PlaneRole::Y, PlaneRole::Cb, PlaneRole::Cr]
+            .into_iter()
+            .enumerate()
+        {
+            let plane = image.plane(i).unwrap();
+            assert_eq!(
+                image.plane_dimensions(i),
+                Some(if i == 0 { (5, 3) } else { (2, 1) })
+            );
+            assert_eq!(plane.format().role(), role);
+            assert_eq!(plane.format().sample(), SampleType::U16);
+            assert_eq!(plane.format().packing(), BitPacking::U10_LSB);
+            assert_eq!(
+                plane.format().subsampling_divisors(),
+                if i == 0 { (1, 1) } else { (2, 2) }
+            );
+            assert_eq!(plane.as_view().row(0).as_ptr(), plane.row(0).as_ptr());
+        }
+        assert_eq!(image.plane(1).unwrap().row_as::<u16>(0).unwrap(), [0, 1023]);
+        assert_eq!(
+            image.plane(2).unwrap().row_as::<u16>(0).unwrap(),
+            [256, 257]
+        );
+        assert!(image.as_planar().is_none());
+
+        let thin = DecodedFrame {
+            planes: vec![vec![0.0, 512.0 / 1023.0, 1.0], vec![], vec![]],
+            plane_dims: vec![(1, 3), (0, 1), (0, 1)],
+            bitdepth: 10,
+            data_type: FrameDataType::Yuv420,
+        }
+        .into_image(None)
+        .unwrap();
+        assert_eq!(thin.plane(0).unwrap().row_as::<u16>(2).unwrap(), [1023]);
+        assert_eq!(thin.plane_dimensions(1), Some((0, 1)));
+        assert!(thin.plane(1).is_none());
+        assert!(thin.plane(3).is_none());
     }
 
     fn evenk_cc_header() -> CoolChicHeader {
@@ -1571,12 +1753,51 @@ mod stream_variants {
     }
 
     #[test]
+    fn zencodec_decodes_in_the_minimal_build() {
+        use zencodec::decode::{Decode, DecodeJob, DecoderConfig};
+
+        let output = crate::codec::CoolChicDecoderConfig
+            .job()
+            .decoder(Cow::Borrowed(EVENK), &[])
+            .unwrap()
+            .decode()
+            .unwrap();
+        let (width, height) = (output.width(), output.height());
+        assert_eq!((width, height), (64, 64));
+        let pixels = output.pixels();
+        let native = decode(EVENK, &Limits::default(), None).unwrap();
+        let info = native.frame_info().unwrap();
+        assert_eq!((info.width, info.height), (width, height));
+        assert!(
+            info.planar_info()
+                .unwrap()
+                .planes
+                .iter()
+                .copied()
+                .eq(native.planes().iter().map(PlaneBuf::format))
+        );
+        for (c, plane) in native.planes().iter().enumerate() {
+            for y in 0..height {
+                assert!(
+                    pixels
+                        .row(y)
+                        .iter()
+                        .copied()
+                        .skip(c)
+                        .step_by(3)
+                        .eq(plane.row(y).iter().copied())
+                );
+            }
+        }
+    }
+
+    #[test]
     fn decodes_even_synthesis_kernels() {
         let h = evenk_cc_header();
         assert!(h.layers_synthesis.iter().all(|l| l.k_size % 2 == 0));
-        let p = decode(EVENK, &Limits::default()).unwrap();
-        assert_eq!((p.width, p.height, p.bitdepth), (64, 64, 8));
-        assert_eq!(p.planes.len(), 3);
+        let p = decode(EVENK, &Limits::default(), None).unwrap();
+        assert_eq!((p.width(), p.height(), p.bitdepth()), (64, 64, 8));
+        assert_eq!(p.planes().len(), 3);
         // Upstream's decode of this stream is bit-identical (max|Δ|=0 over all
         // samples, verified against v5.0.1); this checksum pins that output.
         assert_eq!(fnv_planes(&p), 0x3e19_4aee_c1f8_32cf);
@@ -1610,13 +1831,18 @@ mod stream_variants {
 
     #[test]
     fn decodes_bilinear_final_upsampling() {
-        let p = decode(EVENK_BILINEAR, &Limits::default()).unwrap();
-        assert_eq!((p.width, p.height, p.bitdepth), (64, 64, 8));
+        let p = decode(EVENK_BILINEAR, &Limits::default(), None).unwrap();
+        assert_eq!((p.width(), p.height(), p.bitdepth()), (64, 64, 8));
         // Bit-identical to upstream's decode of the same mutated stream.
         assert_eq!(fnv_planes(&p), 0x951c_b758_96d0_4955);
         // The mode took effect: bilinear differs from the bicubic decode.
-        let bicubic = decode(EVENK, &Limits::default()).unwrap();
-        assert!(p.planes.iter().zip(&bicubic.planes).any(|(a, b)| a != b));
+        let bicubic = decode(EVENK, &Limits::default(), None).unwrap();
+        assert!(
+            p.planes()
+                .iter()
+                .zip(bicubic.planes())
+                .any(|(a, b)| !a.as_view().rows().eq(b.as_view().rows()))
+        );
     }
 }
 
@@ -1627,7 +1853,7 @@ mod tests {
     use alloc::vec;
 
     /// Two independently encoded frames assembled into one all-intra stream.
-    fn two_frame_stream(display_a: u32, display_b: u32) -> (Vec<u8>, Picture, Picture) {
+    fn two_frame_stream(display_a: u32, display_b: u32) -> (Vec<u8>, DecodedImage, DecodedImage) {
         let opt = crate::unstable::TrainOptions {
             arch: 3,
             n_itr: 2000,
@@ -1642,8 +1868,14 @@ mod tests {
             .map(|i| (i % 64) as u8)
             .flat_map(|v| [200, v, v])
             .collect();
-        let a = crate::unstable::encode_rgb8(&rgb_a, 16, 16, &opt, &mut |_| {}).unwrap();
-        let b = crate::unstable::encode_rgb8(&rgb_b, 16, 16, &opt, &mut |_| {}).unwrap();
+        let encode = |rgb| {
+            let pixels =
+                zenpixels::PixelView::from_bytes(rgb, 16, 16, zenpixels::PixelFormat::RGB8_SRGB)
+                    .unwrap();
+            crate::unstable::encode_pixels(pixels, &opt, &mut |_| {}).unwrap()
+        };
+        let a = encode(&rgb_a);
+        let b = encode(&rgb_b);
         let frame = |data: &[u8], display: u32| {
             let (_vh, rest) = VideoHeader::parse(data).unwrap();
             let (mut fh, payload) = FrameHeader::parse(rest).unwrap();
@@ -1660,8 +1892,8 @@ mod tests {
         let mut stream = vh.to_bytes();
         stream.extend_from_slice(&frame(&a.bitstream, display_a));
         stream.extend_from_slice(&frame(&b.bitstream, display_b));
-        let pa = decode(&a.bitstream, &Limits::default()).unwrap();
-        let pb = decode(&b.bitstream, &Limits::default()).unwrap();
+        let pa = decode(&a.bitstream, &Limits::default(), None).unwrap();
+        let pb = decode(&b.bitstream, &Limits::default(), None).unwrap();
         (stream, pa, pb)
     }
 
@@ -1674,11 +1906,15 @@ mod tests {
                 max_frames: 8,
                 ..Default::default()
             },
+            None,
         )
         .unwrap();
         assert_eq!(pics.len(), 2);
-        assert_eq!(pics[0].planes, pa.planes);
-        assert_eq!(pics[1].planes, pb.planes);
+        for (video, still) in pics.iter().zip([pa, pb]) {
+            for (actual, expected) in video.planes().iter().zip(still.planes()) {
+                assert!(actual.as_view().rows().eq(expected.as_view().rows()));
+            }
+        }
     }
 
     #[test]
@@ -1691,13 +1927,14 @@ mod tests {
                 &Limits {
                     max_frames: 8,
                     ..Default::default()
-                }
+                },
+                None
             ),
             Err(Error::Unsupported(_))
         ));
         // And a frame cap below the stream's count is a limits error.
         assert!(matches!(
-            decode_video(&stream, &Limits::default()),
+            decode_video(&stream, &Limits::default(), None),
             Err(Error::LimitExceeded(_))
         ));
     }
@@ -1712,7 +1949,8 @@ mod tests {
                 &Limits {
                     max_frames: 8,
                     ..Default::default()
-                }
+                },
+                None
             ),
             Err(Error::Invalid(_))
         ));
@@ -1755,7 +1993,8 @@ mod tests {
                 &Limits {
                     max_frames: 8,
                     ..Default::default()
-                }
+                },
+                None
             ),
             Err(Error::Truncated(_)) | Err(Error::Invalid(_))
         ));
@@ -1791,7 +2030,8 @@ mod oracle {
                 max_frames: n_frames as u32,
                 ..Default::default()
             };
-            let (_, aux) = decode_video_inner(&data, &limits, false, true, &mut || Ok(())).unwrap();
+            let (_, aux) =
+                decode_video_inner(&data, &limits, false, true, None, &mut || Ok(())).unwrap();
             for (i, fmeta) in meta["frames"].as_array().unwrap().iter().enumerate() {
                 let frame_type = fmeta["frame_type"].as_str().unwrap_or("I");
                 let mut ccs = vec![("residue", &aux[i].residue.raw)];

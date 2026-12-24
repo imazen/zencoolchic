@@ -8,23 +8,18 @@ are input, output, iteration budget, lambda, and architecture index:
 cargo run --release --example encode --features encoder -- input.ppm output.cool 10000 0.001 1
 ```
 
-The current direct entry points live in the doc-hidden `unstable` module and are experimental.
-`encode_rgb8`/`train_rgb8` accept interleaved 8-bit RGB; the encoder does not convert
-color, so use full-range sRGB input. `encode_frame`/`train_frame` take three planar
-`u16` planes: RGB and YUV 4:4:4 at full resolution, or YUV 4:2:0 with
-full-resolution luma and half-resolution chroma (even luma dimensions), at 8–16
-bits per sample. The 4:2:0 loss reproduces upstream's downsample-then-clamp tail
-and per-plane-sample MSE weighting; `Tune::Wasserstein` rejects 4:2:0 the way
-upstream's VGG path requires a full-resolution three-channel tensor.
-Use `encode_pixels` with a `zenpixels::PixelView` for packed sRGB8 and
-`encode_planar` or `encode_planar_video` with `zenpixels::PlanarView` for
-RGB, YUV 4:4:4 and even-sized YUV 4:2:0. These functions accept padded or banded
-rows. Planar roles determine channel order. The planes must agree on storage,
-packing and precision. Use full-width U8 for 8-bit input and right-aligned U16
-for 8–16-bit input. LSB-packed input ignores unused high bits. The legacy
-u16 slice APIs validate the whole sample value against the selected depth.
-Cool-chic carries sample codes and subsampling. Color
-metadata, signal range and chroma siting are unspecified in the stream.
+The experimental encoder lives in `unstable`. Use `encode_pixels` and
+`train_pixels` with a packed sRGB8 `zenpixels::PixelView`. Use `encode_planar`,
+`train_planar` and `encode_planar_video` with `zenpixels::PlanarView` for RGB,
+YUV 4:4:4 and even-sized YUV 4:2:0. These functions read active samples in
+padded and banded rows. Plane roles determine channel order. The planes share
+storage, packing and precision. Use full-width U8 for eight-bit input and
+right-aligned U16 for 8–16-bit input. LSB packing ignores unused high bits.
+
+The 4:2:0 loss reproduces upstream's downsample-then-clamp tail and
+per-plane-sample MSE weighting. `Tune::Wasserstein` requires full-resolution
+channels. Cool-chic carries sample codes and subsampling. Color, signal range
+and chroma siting travel in an external declaration.
 
 `TrainOptions::latent_res = Some((lo, hi))` starts the latent grids below full
 resolution (upstream `--latent_residue lo-hi`); synthesis then runs at the
@@ -53,7 +48,7 @@ overrides to each P/B frame's residue and motion modules — upstream's
 I frames. The unreachable-by-preset `vlop` residue configuration is one use
 of this surface.
 
-`encode_video` encodes multi-frame streams: a `VideoHeader` plus per-frame
+`encode_planar_video` encodes multi-frame streams: a `VideoHeader` plus per-frame
 records in coding order. `VideoOptions` supplies `intra_pos`/`p_pos` display
 positions, `warp_filter` (2/4/8/12, default 8), `itr_motion` motion-pretraining
 iterations (default 1000), and an optional `FlowEstimator` callback — the
@@ -157,11 +152,11 @@ same lossy reconstruction as untagged inputs.
 
 ```rust,no_run
 # fn round_trip(frame: zenpixels::PlanarView<'_>) -> zencoolchic::Result<()> {
-use zencoolchic::{Limits, decode_planar, unstable::encode_planar_with_info};
+use zencoolchic::{Limits, decode, unstable::encode_planar_with_info};
 
 let (encoded, external) = encode_planar_with_info(frame, &Default::default(), &mut |_| {})?;
-let decoded = decode_planar(&encoded.bitstream, &Limits::default(), Some(&external))?;
-let pixels = decoded.as_view();
+let decoded = decode(&encoded.bitstream, &Limits::default(), Some(&external))?;
+let pixels = decoded.as_planar().expect("the encoder uses a complete planar grid").as_view();
 # let _ = pixels;
 # Ok(())
 # }
@@ -169,13 +164,17 @@ let pixels = decoded.as_view();
 
 Retain the `FrameInfo` fields with the bitstream and pass them back on decode.
 `encode_planar_video_with_info` returns one declaration per frame in display
-order. Pass the declarations to `decode_planar` or `decode_video_planar` to
-attach them to owned zenpixels frames, or to `Picture::as_planar_view_with_info`
-for compatibility. These APIs check dimensions, channel roles and sample
-precision. Both U8 and right-aligned U16 can declare eight significant bits.
-They ignore claims about sample content because the codec is lossy.
-A native decode without a declaration leaves color unspecified. Odd 4:2:0
-frames retain their individual floor-sized chroma planes through `Picture::plane`.
+order. Pass the declarations to `decode`, `decode_video` or
+`decode_with_details` to attach them to the owned output. The decoder checks
+dimensions, channel roles and precision against the frame headers. Both U8
+and right-aligned U16 can declare eight significant bits. The lossy decoder
+drops external claims about sample content. A native decode without a
+declaration leaves color unspecified. For odd 4:2:0, use `DecodedImage::planes`
+and `DecodedImage::plane_dimensions` to read the floor-sized components.
+`DecodedImage::into_planes` transfers the actual buffers. Use the image's
+color, HDR and chroma accessors for the external facts. `frame_info()`
+returns a complete shared declaration only when its geometry matches the
+stored samples.
 
 For packed RGB decoding through zencodec, provide an external packed `FrameInfo`
 with `CoolChicDecodeJob::with_frame_info`. In video it must match every frame.
@@ -185,7 +184,7 @@ format. HDR metadata and provenance travel with the resulting pixel views.
 
 ## zencodec API
 
-With `zencodec,encoder`, use the public `codec::CoolChicEncoderConfig` rather than the
+With the `encoder` feature, use the public `codec::CoolChicEncoderConfig` rather than the
 experimental raw-buffer entry point. It wraps the same trainer and writer, accepts strided
 `zenpixels::PixelView` RGB8 sRGB input, and implements the usual config → job → encoder flow:
 
