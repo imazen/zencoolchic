@@ -247,7 +247,7 @@ fn planar_input<'a>(
             data_type != FrameDataType::Rgb || range != zenpixels::SignalRange::Full
         })
         || frame
-            .effective_alpha()
+            .alpha_override()
             .is_some_and(|alpha| alpha != zenpixels::AlphaMode::None)
         || frame.chroma_siting() != ChromaSiting::Unknown
         || frame
@@ -1190,6 +1190,8 @@ pub fn train_planar(
     log: &mut dyn FnMut(String),
 ) -> crate::Result<TrainReport> {
     let (frame_data_type, bitdepth, planes) = planar_samples(&frame)?;
+    // Refuse the same contradictory declarations as the encoder.
+    external_planar_info(&frame, frame_data_type, bitdepth)?;
     let (_hdr, shape, template, target, wass, dist, gain, n_pix, out_init) =
         setup(frame_data_type, bitdepth, &planes, opt)?;
     let pb = Problem {
@@ -1346,6 +1348,60 @@ mod tests {
         assert!(ch.flag_common_randomness);
         let pic = crate::decode(&report.bitstream, &crate::Limits::default(), None).unwrap();
         assert_eq!((pic.width(), pic.height()), (w as u32, h as u32));
+    }
+
+    /// Contradictory color facts are refused before any training starts.
+    #[test]
+    fn planar_entry_points_reject_contradictory_metadata() {
+        use zenpixels::{AlphaMode, MatrixCoefficients, SignalRange};
+        let samples = [0u16, 1, 2, 3];
+        let frame = planar(FrameDataType::Yuv444, 10, 2, 2, [&samples; 3]);
+        // Too few iterations: reaching `setup` reports a different error.
+        let opt = TrainOptions {
+            n_itr: 0,
+            ..Default::default()
+        };
+        let conflict = |frame: PlanarView<'_>| {
+            let message = "external matrix, chroma geometry or alpha conflicts with frame layout";
+            let trained = train_planar(frame.clone(), &opt, &mut |_| {}).err();
+            let encoded = encode_planar_with_info(frame, &opt, &mut |_| {}).err();
+            assert_eq!(trained, Some(Error::InvalidArgument(message)));
+            assert_eq!(trained, encoded);
+        };
+        conflict(
+            frame
+                .clone()
+                .with_matrix_coefficients(MatrixCoefficients::IDENTITY),
+        );
+        conflict(frame.clone().with_chroma_siting(ChromaSiting::TopLeft));
+        let alpha = frame.clone().with_alpha_override(AlphaMode::Straight);
+        conflict(alpha.clone());
+        assert_eq!(
+            encode_planar(alpha, &opt, &mut |_| {}).err(),
+            Some(Error::InvalidArgument(
+                "use encode_planar_with_info for external color metadata"
+            ))
+        );
+        let ranges = frame
+            .clone()
+            .with_color(ColorSpace::SRGB)
+            .with_range_override(SignalRange::Narrow);
+        assert_eq!(
+            train_planar(ranges, &opt, &mut |_| {}).err(),
+            Some(Error::InvalidArgument("conflicting external signal ranges"))
+        );
+        // Consistent metadata gets past validation to the settings check.
+        assert_eq!(
+            train_planar(
+                frame.with_matrix_coefficients(MatrixCoefficients::BT2020_NCL),
+                &opt,
+                &mut |_| {}
+            )
+            .err(),
+            Some(Error::InvalidArgument(
+                "lr must be positive, iterations >= 2000, arch <= 3"
+            ))
+        );
     }
 
     /// `Tune::Wasserstein` without [`TrainOptions::vgg`] is an argument error.

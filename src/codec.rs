@@ -377,7 +377,10 @@ impl<'a> DecodeJob<'a> for CoolChicDecodeJob {
             return Err(Error::LimitExceeded("pixels").into());
         }
         let format = self.output_format(width, height, f.bitdepth, preferred)?;
-        let promote_rgb8 = format == PixelFormat::RGB16_SRGB;
+        // Frames can differ in depth, so keep the caller's preference for any
+        // eight-bit frame rather than the format chosen for the first one.
+        let promote_rgb8 = zencodec::decode::negotiate_pixel_format(preferred, DECODE_FORMATS)
+            == Some(PixelFormat::RGB16_SRGB);
         let inter = v
             .coding_structure()?
             .iter()
@@ -555,6 +558,41 @@ pub struct CoolChicAnimationDecoder {
     info: ImageInfo,
 }
 
+impl CoolChicAnimationDecoder {
+    /// Apply the caller's limits to the next frame in coding order before
+    /// decoding its payload. Construction only sees the first frame.
+    fn check_next_frame(&self) -> Result<(), At<CodecError>> {
+        let Some((residue, motion)) = self.dec.next_headers()? else {
+            return Ok(());
+        };
+        let [height, width] = residue.img_size;
+        let pixels = u64::from(width) * u64::from(height);
+        let decoded: u64 = self.dec.decoded_pixels().sum();
+        let limits = &self.job.limits;
+        limits.check_dimensions(width, height).map_err(limit)?;
+        limits.check_total_pixels(decoded + pixels).map_err(limit)?;
+        if limits.max_memory_bytes.is_some() {
+            // The estimate doubles one payload for the residue and motion pair,
+            // so use whichever network needs more.
+            let bpp = PixelFormat::RGB16_SRGB.layout().bytes_per_pixel() as u64;
+            let estimate = |h: &CoolChicHeader| {
+                crate::decode::estimate_decode_bytes(h, motion.is_some(), 1, bpp)
+            };
+            let mut bytes = estimate(&residue)?;
+            if let Some(motion) = &motion {
+                bytes = bytes.max(estimate(motion)?);
+            }
+            // Decoded frames keep three f32 planes. Any of them may still need
+            // an output canvas after this frame.
+            let largest = self.dec.decoded_pixels().max().unwrap_or(0);
+            limits
+                .check_memory(bytes + 12 * decoded + bpp * largest)
+                .map_err(limit)?;
+        }
+        Ok(())
+    }
+}
+
 impl zencodec::decode::AnimationFrameDecoder for CoolChicAnimationDecoder {
     type Error = At<CodecError>;
     fn wrap_sink_error(err: zencodec::decode::SinkError) -> Self::Error {
@@ -587,7 +625,17 @@ impl zencodec::decode::AnimationFrameDecoder for CoolChicAnimationDecoder {
         } else {
             Some(crate::latent::SequentialThreads::install())
         };
-        self.dec.pull_display(i, &mut check)?;
+        // Release the previous output before allocating for this frame.
+        self.canvas = None;
+        while self.dec.frame(i).is_none() {
+            // Construction already checked the limits of a single frame.
+            if self.dec.n_frames() > 1 {
+                self.check_next_frame()?;
+            }
+            if !self.dec.step(None, &mut check)? {
+                break;
+            }
+        }
         let frame = self
             .dec
             .frame(i)

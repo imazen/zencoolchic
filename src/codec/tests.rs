@@ -1174,3 +1174,210 @@ fn animation_rejects_a_frame_count_the_header_cannot_store() {
         ResourceError::Limits(LimitKind::Frames).into()
     );
 }
+
+/// Intra frames of the given depth and height, each 4 pixels wide.
+fn intra_video(frames: &[(u32, u32)]) -> Vec<u8> {
+    let mut video = VideoHeader {
+        n_frames: frames.len() as u32,
+        intra_pos: (0..frames.len() as u32).collect(),
+        p_pos: vec![],
+    }
+    .to_bytes();
+    for (index, &(depth, height)) in frames.iter().enumerate() {
+        let image = fixture_at(FrameDataType::Rgb, depth, height, 4);
+        let (_, body) = VideoHeader::parse(&image).unwrap();
+        let (mut frame, payload) = FrameHeader::parse(body).unwrap();
+        frame.display_index = index as u32;
+        video.extend(frame.to_bytes());
+        video.extend_from_slice(payload);
+    }
+    video
+}
+
+/// Render every frame in display order, or stop at the first error.
+fn render_all(video: &[u8], limits: ResourceLimits) -> (Vec<u32>, Option<ErrorCategory>) {
+    let mut dec = CoolChicDecoderConfig
+        .job()
+        .with_limits(limits)
+        .animation_frame_decoder(Cow::Borrowed(video), &[])
+        .unwrap();
+    let mut shown = Vec::new();
+    loop {
+        match dec.render_next_frame(None) {
+            Ok(Some(frame)) => shown.push(frame.frame_index()),
+            Ok(None) => return (shown, None),
+            Err(error) => {
+                assert_eq!(error.error().codec(), Some("zencoolchic"));
+                return (shown, Some(category(error)));
+            }
+        }
+    }
+}
+
+#[test]
+fn animation_applies_the_rgb16_preference_to_a_later_rgb8_frame() {
+    let video = intra_video(&[(10, 3), (8, 3)]);
+    let render = |preferred: &[PixelFormat]| {
+        let mut dec = CoolChicDecoderConfig
+            .job()
+            .animation_frame_decoder(Cow::Borrowed(&video), preferred)
+            .unwrap();
+        let first = dec.render_next_frame(None).unwrap().unwrap();
+        assert_eq!(
+            first.pixels().format().layout().packing(),
+            BitPacking::U10_LSB
+        );
+        let second = dec.render_next_frame(None).unwrap().unwrap();
+        (
+            second.pixels().format().clone(),
+            second.pixels().as_contiguous_bytes().unwrap().to_vec(),
+        )
+    };
+    let (format, codes) = render(&[]);
+    assert_eq!(format, PixelFormat::RGB8_SRGB);
+    let (format, wide) = render(&[PixelFormat::RGB16_SRGB]);
+    assert_eq!(format, PixelFormat::RGB16_SRGB);
+    // An eight-bit code c is c * 257 in full-range sixteen-bit samples.
+    let expected: Vec<u8> = codes.iter().flat_map(|&c| [c, c]).collect();
+    assert_eq!(wide, expected);
+}
+
+#[test]
+fn planar_declaration_keeps_its_alpha_statement() {
+    use zenpixels::{PlanarInfo, SignalInfo};
+
+    // Even 4:4:4 uses a PlanarBuf and round-trips the complete declaration.
+    let bytes = fixture(FrameDataType::Yuv444, 8);
+    let formats = crate::decode::plane_formats(FrameDataType::Yuv444, 8, SampleType::U8).unwrap();
+    let signal =
+        PlanarInfo::new(Cow::Borrowed(&formats)).with_alpha_override(Some(AlphaMode::None));
+    let info = FrameInfo::new(4, 3, SignalInfo::Planar(signal));
+    let image = crate::decode(&bytes, &crate::Limits::default(), Some(&info)).unwrap();
+    let returned = image.frame_info().unwrap();
+    assert_eq!(
+        returned.planar_info().unwrap().alpha_override,
+        Some(AlphaMode::None)
+    );
+}
+
+#[test]
+fn animation_limits_apply_to_a_later_larger_frame() {
+    let grown = intra_video(&[(8, 3), (8, 400)]);
+    assert_eq!(
+        render_all(&grown, ResourceLimits::none()),
+        (vec![0, 1], None)
+    );
+    let first = first_header(&grown);
+    let memory = crate::decode::estimate_decode_bytes(&first, false, 2, 6).unwrap();
+    for (limits, kind) in [
+        (
+            ResourceLimits::none().with_max_memory(memory),
+            LimitKind::Memory,
+        ),
+        (
+            ResourceLimits::none().with_max_height(10),
+            LimitKind::Height,
+        ),
+    ] {
+        let expected = ResourceError::Limits(kind).into();
+        assert_eq!(render_all(&grown, limits), (vec![0], Some(expected)));
+    }
+}
+
+fn first_header(video: &[u8]) -> CoolChicHeader {
+    let (_, body) = VideoHeader::parse(video).unwrap();
+    let (_, payload) = FrameHeader::parse(body).unwrap();
+    CoolChicHeader::parse(payload).unwrap().0
+}
+
+#[test]
+fn animation_total_pixels_sums_frames_in_coding_order() {
+    let total = |max| ResourceLimits::none().with_max_total_pixels(max);
+    let exceeded = Some(ResourceError::Limits(LimitKind::TotalPixels).into());
+
+    // Frames of 12 and 20 pixels each fit a cap of 31. Their sum does not.
+    let pair = intra_video(&[(8, 3), (8, 5)]);
+    assert_eq!(render_all(&pair, total(32)), (vec![0, 1], None));
+    assert_eq!(render_all(&pair, total(31)), (vec![0], exceeded));
+
+    // Three 16x16 frames, coded I0 P2 B1. Reference reuse and the separate
+    // motion payloads add nothing to the 768-pixel sum.
+    let inter = video_fixture();
+    assert_eq!(render_all(&inter, total(768)), (vec![0, 1, 2], None));
+    // Display frame 1 is coded last, so it is the one over the cap.
+    assert_eq!(render_all(&inter, total(767)), (vec![0], exceeded));
+}
+
+#[test]
+fn animation_memory_counts_earlier_frames_at_their_own_size() {
+    let video = intra_video(&[(8, 3), (8, 400), (8, 300)]);
+    let header = first_header(&intra_video(&[(8, 300)]));
+    // The smaller last frame still shares memory with the 400-row frame.
+    let last = crate::decode::estimate_decode_bytes(&header, false, 1, 6).unwrap();
+    let retained = 12 * (4 * 3 + 4 * 400) + 6 * (4 * 400);
+    let dec = |limits| {
+        let mut dec = CoolChicDecoderConfig
+            .job()
+            .with_limits(limits)
+            .animation_frame_decoder(Cow::Borrowed(&video), &[])
+            .unwrap();
+        // Drive the first two frames without a cap, then check the third.
+        dec.dec.step(None, &mut || Ok(())).unwrap();
+        dec.dec.step(None, &mut || Ok(())).unwrap();
+        dec.check_next_frame().map_err(category)
+    };
+    let memory = |max| ResourceLimits::none().with_max_memory(max);
+    assert_eq!(dec(memory(last + retained)), Ok(()));
+    assert_eq!(
+        dec(memory(last + retained - 1)),
+        Err(ResourceError::Limits(LimitKind::Memory).into())
+    );
+}
+
+#[test]
+fn animation_memory_uses_the_larger_motion_network() {
+    use crate::unstable::{ModuleArch, TrainOptions, VideoOptions, encode_planar_video};
+    use zenpixels::{PlanarBuf, PlaneFormat, PlaneRole, RowAlign};
+    let formats = [PlaneRole::R, PlaneRole::G, PlaneRole::B]
+        .map(|role| PlaneFormat::new(role, SampleType::U8));
+    let frame = PlanarBuf::new_zeroed(16, 16, &formats, RowAlign::Tight).unwrap();
+    let video = encode_planar_video(
+        &[frame.as_view(), frame.as_view()],
+        &[0],
+        &[1],
+        &TrainOptions {
+            arch: 3,
+            n_itr: 2000,
+            rdoq: false,
+            ..Default::default()
+        },
+        &mut VideoOptions {
+            custom_motion: Some(ModuleArch {
+                layers_synthesis: Some("100-1-linear-relu,X-1-linear-none".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        &mut |_| {},
+    )
+    .unwrap()
+    .bitstream;
+    let mut dec = CoolChicDecoderConfig
+        .job()
+        .animation_frame_decoder(Cow::Borrowed(&video), &[])
+        .unwrap();
+    dec.dec.step(None, &mut || Ok(())).unwrap();
+    let (residue, motion) = dec.dec.next_headers().unwrap().unwrap();
+    let estimate = |h: &CoolChicHeader| {
+        crate::decode::estimate_decode_bytes(h, true, 1, 6).unwrap() + (12 + 6) * 256
+    };
+    let (residue, motion) = (estimate(&residue), estimate(&motion.unwrap()));
+    assert!(motion > residue);
+    dec.job.limits = ResourceLimits::none().with_max_memory(motion - 1);
+    assert_eq!(
+        category(dec.check_next_frame().unwrap_err()),
+        ResourceError::Limits(LimitKind::Memory).into()
+    );
+    dec.job.limits = ResourceLimits::none().with_max_memory(motion);
+    dec.check_next_frame().unwrap();
+}

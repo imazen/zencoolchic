@@ -1036,6 +1036,9 @@ impl DecodedFrame {
             if let Some(range) = d.range_override {
                 pixels = pixels.with_range_override(range);
             }
+            if let Some(alpha) = d.alpha_override {
+                pixels = pixels.with_alpha_override(alpha);
+            }
             if let Some(origin) = info.origin.as_deref() {
                 pixels = pixels.with_origin(origin.clone());
             }
@@ -1135,6 +1138,12 @@ pub(crate) fn decode_inter<'a>(
 ) -> Result<(DecodedFrame, FrameAux, &'a [u8])> {
     // Residue first, then motion, in stream order.
     let (residue, r_grids, r_hyper, rest) = decode_coolchic(data, limits, check)?;
+    // Callers budget for the residue size, so check the motion size before
+    // decoding its payload.
+    let (motion_header, _) = CoolChicHeader::parse(rest)?;
+    if motion_header.img_size.map(|v| v as usize) != [residue.h, residue.w] {
+        return Err(Error::Invalid("reference/residue/motion size mismatch"));
+    }
     let (motion, m_grids, m_hyper, rest) = decode_coolchic(rest, limits, check)?;
 
     let mut refs = Vec::with_capacity(index_references.len());
@@ -1310,13 +1319,13 @@ pub fn decode_with_details(
 /// Incremental video decoder (upstream `decode_video` + `decode_frame`): the
 /// header and coding structure are parsed at construction and each [`step`]
 /// decodes one frame in coding order. Frames are stored display-indexed — they
-/// double as P/B references — so a caller may pull display-order frames as they
-/// become available via [`pull_display`]. `D` is the stream carrier: a slice for
+/// double as P/B references — so a caller may read display-order frames as they
+/// become available via [`frame`]. `D` is the stream carrier: a slice for
 /// borrowed input, an owned `Vec<u8>` for a self-contained (e.g. `'static`)
 /// decoder.
 ///
 /// [`step`]: Self::step
-/// [`pull_display`]: Self::pull_display
+/// [`frame`]: Self::frame
 pub(crate) struct VideoDecoder<D> {
     data: D,
     /// Offset into `data` of the next frame header.
@@ -1376,6 +1385,34 @@ impl<D: AsRef<[u8]>> VideoDecoder<D> {
     /// The decoded frame at a display index, once its coding pass has run.
     pub(crate) fn frame(&self, display: usize) -> Option<&DecodedFrame> {
         self.frames.get(display).and_then(|f| f.as_ref())
+    }
+
+    /// Residue and, for inter frames, motion payload headers of the next frame in
+    /// coding order, without decoding either payload.
+    pub(crate) fn next_headers(&self) -> Result<Option<(CoolChicHeader, Option<CoolChicHeader>)>> {
+        if self.pos >= self.structure.len() {
+            return Ok(None);
+        }
+        let (frame, payload) = FrameHeader::parse(&self.data.as_ref()[self.rest..])?;
+        let (residue, rest) = CoolChicHeader::parse(payload)?;
+        if frame.frame_type == FrameType::I {
+            return Ok(Some((residue, None)));
+        }
+        let motion = rest
+            .get(residue.nn_n_bytes as usize..)
+            .and_then(|rest| rest.get(residue.n_bytes_latent as usize..))
+            .ok_or(Error::Truncated("cool-chic payload"))?;
+        let (motion, _) = CoolChicHeader::parse(motion)?;
+        Ok(Some((residue, Some(motion))))
+    }
+
+    /// Luma or RGB pixel counts of the frames decoded so far. Each frame appears
+    /// once, however many later frames reference it.
+    pub(crate) fn decoded_pixels(&self) -> impl Iterator<Item = u64> + '_ {
+        self.frames.iter().flatten().map(|frame| {
+            let (width, height) = frame.plane_dims[0];
+            u64::from(width) * u64::from(height)
+        })
     }
 
     /// Decodes the next frame in coding order; `false` once all are decoded.
@@ -1453,21 +1490,6 @@ impl<D: AsRef<[u8]>> VideoDecoder<D> {
         }
         self.pos += 1;
         Ok(true)
-    }
-
-    /// Decodes coding-order frames until the frame at display index `display`
-    /// is available; `false` when the stream ends with it uncoded.
-    pub(crate) fn pull_display(
-        &mut self,
-        display: usize,
-        check: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<bool> {
-        while self.pos < self.structure.len()
-            && self.frames.get(display).is_some_and(|f| f.is_none())
-        {
-            self.step(None, check)?;
-        }
-        Ok(self.frame(display).is_some())
     }
 
     /// Consumes the decoder once fully stepped, returning display-order frames
