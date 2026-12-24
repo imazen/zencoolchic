@@ -15,9 +15,9 @@
 //! video header, a heuristic which can collide with unrelated data. Always validate headers.
 //! One-shot and row decode accept a single RGB I-frame. The animation decoder accepts RGB video.
 //! Use the native planar decoder for YUV streams.
-//! RGB streams have no color carrier; output assumes full-range sRGB, as the RGB8 encoder
-//! requires. RGB 9–16-bit samples are scaled to full-range RGB16 with nearest integer
-//! rounding (source precision is recorded in `ImageInfo`). No HDR transfer is inferred.
+//! RGB8 keeps the conventional sRGB output. Higher-depth RGB defaults to untagged
+//! native codes. A caller can supply an out-of-band zenpixels frame declaration
+//! to attach active color, HDR metadata and provenance without converting samples.
 //!
 //! The codec needs the whole image at once: the pull/streaming executor decodes fully at
 //! construction and yields row batches of the result, and push decode copies the one-shot
@@ -57,7 +57,10 @@ use zencodec::errors::{
     InvalidKind, LimitKind, RequestError, ResourceError, UnsupportedImageKind,
 };
 use zencodec::{ImageFormat, ImageInfo, ResourceLimits, SharedPulse};
-use zenpixels::{PixelBuf, PixelFormat, PixelView};
+use zenpixels::{
+    AlphaMode, BitPacking, ColorSpace, FrameInfo, PixelBuf, PixelFormat, PixelView, SampleLayout,
+    SampleType,
+};
 
 impl CategorizedError for Error {
     fn codec_name(&self) -> Option<&'static str> {
@@ -137,6 +140,7 @@ pub struct CoolChicDecoderConfig;
 pub struct CoolChicDecodeJob {
     limits: ResourceLimits,
     pulse: SharedPulse,
+    external: Option<FrameInfo<'static>>,
 }
 
 static DECODE_FORMATS: &[PixelFormat] = &[PixelFormat::RGB8_SRGB, PixelFormat::RGB16_SRGB];
@@ -175,11 +179,7 @@ fn check_decode_budget(
     format: &PixelFormat,
 ) -> Result<(), At<CodecError>> {
     if limits.max_memory_bytes.is_some() {
-        let bpp = if *format == PixelFormat::RGB16_SRGB {
-            6
-        } else {
-            3
-        };
+        let bpp = format.layout().bytes_per_pixel() as u64;
         let est = crate::decode::estimate_decode_bytes(h, inter, n_frames, bpp)?;
         limits.check_memory(est).map_err(limit)?;
     }
@@ -224,11 +224,61 @@ fn info(f: &FrameHeader, h: &CoolChicHeader) -> ImageInfo {
         .with_channel_count(3)
 }
 
-fn native_format(bitdepth: u32) -> PixelFormat {
-    if bitdepth == 8 {
-        PixelFormat::RGB8_SRGB
-    } else {
-        PixelFormat::RGB16_SRGB
+fn rgb_layout(bitdepth: u32) -> Result<SampleLayout, Error> {
+    match bitdepth {
+        8 => Ok(SampleLayout::RGB8),
+        16 => Ok(SampleLayout::RGB16),
+        9..=15 => SampleLayout::RGB16
+            .try_with_packing(
+                BitPacking::lsb(bitdepth as u8).ok_or(Error::Invalid("RGB bitdepth"))?,
+            )
+            .map_err(|_| Error::Invalid("RGB sample packing")),
+        _ => Err(Error::Invalid("RGB bitdepth")),
+    }
+}
+
+impl CoolChicDecodeJob {
+    /// Interpret RGB samples using a caller-owned packed frame declaration.
+    ///
+    /// The layout and dimensions must match the source codes. For animation
+    /// this declaration applies to every frame. The probe continues to report
+    /// the stream's embedded source facts, and output uses the supplied active
+    /// color, mastering and light-level metadata, and separate provenance.
+    #[must_use]
+    pub fn with_frame_info(mut self, info: FrameInfo<'static>) -> Self {
+        self.external = Some(info);
+        self
+    }
+
+    fn output_format(
+        &self,
+        width: u32,
+        height: u32,
+        bitdepth: u32,
+        preferred: &[PixelFormat],
+    ) -> Result<PixelFormat, Error> {
+        let layout = rgb_layout(bitdepth)?;
+        if let Some(info) = &self.external {
+            crate::pixel_info::check_frame_info(info, width, height)?;
+            let format = info.packed_format().ok_or(Error::InvalidArgument(
+                "expected an external packed RGB declaration",
+            ))?;
+            if format.layout() != layout {
+                return Err(Error::InvalidArgument(
+                    "external sample layout differs from the stream",
+                ));
+            }
+            crate::pixel_info::check_color(format.color(), bitdepth)?;
+            return Ok(format.clone());
+        }
+        if bitdepth == 8 {
+            return Ok(
+                zencodec::decode::negotiate_pixel_format(preferred, DECODE_FORMATS)
+                    .unwrap_or(PixelFormat::RGB8_SRGB),
+            );
+        }
+        PixelFormat::new(layout, ColorSpace::untagged(3, AlphaMode::None))
+            .map_err(|_| Error::Invalid("native RGB pixel format"))
     }
 }
 
@@ -247,6 +297,7 @@ impl<'a> DecodeJob<'a> for CoolChicDecodeJob {
     }
     fn probe(&self, data: &[u8]) -> Result<ImageInfo, Self::Error> {
         let (f, h) = self.headers(data)?;
+        self.output_format(h.img_size[1], h.img_size[0], f.bitdepth, &[])?;
         Ok(info(&f, &h))
     }
     fn output_info(&self, data: &[u8]) -> Result<OutputInfo, Self::Error> {
@@ -254,7 +305,7 @@ impl<'a> DecodeJob<'a> for CoolChicDecodeJob {
         Ok(OutputInfo::full_decode(
             h.img_size[1],
             h.img_size[0],
-            native_format(f.bitdepth),
+            self.output_format(h.img_size[1], h.img_size[0], f.bitdepth, &[])?,
         ))
     }
     fn decoder(
@@ -263,22 +314,11 @@ impl<'a> DecodeJob<'a> for CoolChicDecodeJob {
         preferred: &[PixelFormat],
     ) -> Result<Self::Dec, Self::Error> {
         let (f, h) = self.headers(&data)?;
-        let native = native_format(f.bitdepth);
-        let available: &[PixelFormat] = if f.bitdepth == 8 {
-            DECODE_FORMATS
-        } else {
-            core::slice::from_ref(&native)
-        };
-        let format =
-            zencodec::decode::negotiate_pixel_format(preferred, available).unwrap_or(native);
+        let format = self.output_format(h.img_size[1], h.img_size[0], f.bitdepth, preferred)?;
         check_decode_budget(&self.limits, &h, false, 1, &format)?;
         let bytes = u64::from(h.img_size[0])
             * u64::from(h.img_size[1])
-            * if format == PixelFormat::RGB8_SRGB {
-                3
-            } else {
-                6
-            };
+            * format.layout().bytes_per_pixel() as u64;
         self.limits.check_output_size(bytes).map_err(limit)?;
         Ok(CoolChicDecoder {
             job: self,
@@ -336,14 +376,8 @@ impl<'a> DecodeJob<'a> for CoolChicDecodeJob {
         if u64::from(width) * u64::from(height) > crate::Limits::default().max_pixels {
             return Err(Error::LimitExceeded("pixels").into());
         }
-        let native = native_format(f.bitdepth);
-        let available: &[PixelFormat] = if f.bitdepth == 8 {
-            DECODE_FORMATS
-        } else {
-            core::slice::from_ref(&native)
-        };
-        let format =
-            zencodec::decode::negotiate_pixel_format(preferred, available).unwrap_or(native);
+        let format = self.output_format(width, height, f.bitdepth, preferred)?;
+        let promote_rgb8 = format == PixelFormat::RGB16_SRGB;
         let inter = v
             .coding_structure()?
             .iter()
@@ -379,7 +413,7 @@ impl<'a> DecodeJob<'a> for CoolChicDecodeJob {
             job: self,
             canvas: None,
             yield_pos: 0,
-            format,
+            promote_rgb8,
             info: info(&f, &h),
         })
     }
@@ -418,39 +452,46 @@ impl Decode for CoolChicDecoder<'_> {
             },
             stop,
         )?;
-        let wide = picture.bitdepth > 8 || self.format == PixelFormat::RGB16_SRGB;
-        let bytes = rgb_bytes(&picture, wide)?;
+        let buf = rgb_buffer(&picture, self.format, self.job.external.as_ref())?;
         stop.check().map_err(Error::from)?;
-        let buf = PixelBuf::from_bytes(bytes, picture.width, picture.height, self.format)
-            .map_err(pixel_buffer_error)?;
         Ok(DecodeOutput::new(buf, self.info))
     }
 }
 
-/// Interleaved RGB8 (`wide = false`) or full-range RGB16 native-endian bytes of
-/// an RGB picture's planes, scaling sub-16-bit samples with nearest integer
-/// rounding.
-fn rgb_bytes(picture: &crate::decode::Picture, wide: bool) -> Result<Vec<u8>, At<CodecError>> {
+fn rgb_buffer(
+    picture: &crate::Picture,
+    format: PixelFormat,
+    external: Option<&FrameInfo<'_>>,
+) -> Result<PixelBuf, At<CodecError>> {
+    let wide = format.layout().sample() == SampleType::U16;
+    let promote_rgb8 = wide && picture.bitdepth == 8;
     let n = picture.width as usize * picture.height as usize;
     let mut bytes = Vec::new();
     bytes
-        .try_reserve_exact(n * if wide { 6 } else { 3 })
+        .try_reserve_exact(n * format.layout().bytes_per_pixel())
         .map_err(|_| {
             CodecError::new(Some("zencoolchic"), ResourceError::OutOfMemory.into()).start_at()
         })?;
-    let max = (1u32 << picture.bitdepth) - 1;
     for i in 0..n {
         for plane in &picture.planes {
+            let sample = plane[i];
             if wide {
-                let sample =
-                    ((u64::from(plane[i]) * 65535 + u64::from(max) / 2) / u64::from(max)) as u16;
-                bytes.extend_from_slice(&sample.to_ne_bytes());
+                let word = if promote_rgb8 { sample * 257 } else { sample };
+                bytes.extend_from_slice(&word.to_ne_bytes());
             } else {
-                bytes.push(plane[i] as u8);
+                bytes.push(sample as u8);
             }
         }
     }
-    Ok(bytes)
+    let mut buf = PixelBuf::from_bytes(bytes, picture.width, picture.height, format)
+        .map_err(pixel_buffer_error)?;
+    if let Some(info) = external {
+        buf = buf.with_hdr(info.hdr.clone());
+        if let Some(origin) = info.origin.as_deref() {
+            buf = buf.with_origin(origin.clone());
+        }
+    }
+    Ok(buf)
 }
 
 fn pixel_buffer_error(e: At<zenpixels::BufferError>) -> At<CodecError> {
@@ -508,7 +549,7 @@ pub struct CoolChicAnimationDecoder {
     job: CoolChicDecodeJob,
     canvas: Option<PixelBuf>,
     yield_pos: usize,
-    format: PixelFormat,
+    promote_rgb8: bool,
     info: ImageInfo,
 }
 
@@ -553,21 +594,19 @@ impl zencodec::decode::AnimationFrameDecoder for CoolChicAnimationDecoder {
         if picture.data_type != FrameDataType::Rgb {
             return Err(Error::Unsupported("only RGB frames are supported by zencodec").into());
         }
-        let wide = picture.bitdepth > 8 || self.format == PixelFormat::RGB16_SRGB;
-        let bytes = u64::from(picture.width) * u64::from(picture.height) * if wide { 6 } else { 3 };
-        self.job.limits.check_output_size(bytes).map_err(limit)?;
-        let format = if wide {
-            PixelFormat::RGB16_SRGB
+        let preferred = if self.promote_rgb8 {
+            &DECODE_FORMATS[1..]
         } else {
-            PixelFormat::RGB8_SRGB
+            &[]
         };
-        let canvas = PixelBuf::from_bytes(
-            rgb_bytes(&picture, wide)?,
-            picture.width,
-            picture.height,
-            format,
-        )
-        .map_err(pixel_buffer_error)?;
+        let format =
+            self.job
+                .output_format(picture.width, picture.height, picture.bitdepth, preferred)?;
+        let bytes = u64::from(picture.width)
+            * u64::from(picture.height)
+            * format.layout().bytes_per_pixel() as u64;
+        self.job.limits.check_output_size(bytes).map_err(limit)?;
+        let canvas = rgb_buffer(&picture, format, self.job.external.as_ref())?;
         self.yield_pos += 1;
         let canvas = self.canvas.insert(canvas);
         Ok(Some(zencodec::decode::AnimationFrame::new(

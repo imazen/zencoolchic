@@ -142,6 +142,44 @@ optimizer parity. Frozen dumps are checked in and decompressed in Rust during th
 Only regeneration needs the pinned upstream environment described in
 [PORTING.md](../PORTING.md#reference-environment).
 
+## HDR and external frame declarations
+
+Cool-chic v5 stores each frame's RGB or YUV layout and bit depth. It leaves
+primaries, transfer, range, matrix, chroma siting, and mastering and light-level
+metadata to the caller. The [upstream frame header](https://github.com/Orange-OpenSource/Cool-Chic/blob/a6fe38a414dd098b39c41636bd6e423626402f7e/coolchic/bitstream/header/header.py#L171)
+defines the fields. This repository writes raw `.cool` files.
+
+Pass a tagged planar RGB or YUV view to `unstable::encode_planar_with_info`.
+It returns the encoded report and an owned zenpixels `FrameInfo` with the
+color interpretation, HDR metadata and origin kept separate. PQ and HLG
+require 10–16-bit samples. The encoder operates on code values and uses the
+same lossy reconstruction as untagged inputs.
+
+```rust,no_run
+# fn round_trip(frame: zenpixels::PlanarView<'_>) -> zencoolchic::Result<()> {
+use zencoolchic::{Limits, decode, unstable::encode_planar_with_info};
+
+let (encoded, external) = encode_planar_with_info(frame, &Default::default(), &mut |_| {})?;
+let decoded = decode(&encoded.bitstream, &Limits::default())?;
+let pixels = decoded.as_planar_view_with_info(&external)?;
+# let _ = pixels;
+# Ok(())
+# }
+```
+
+Retain the `FrameInfo` fields with the bitstream and pass them back on decode.
+`encode_planar_video_with_info` returns one declaration per frame in display
+order. `as_planar_view_with_info` checks dimensions, layout and precision before
+attaching the declaration. It ignores claims about sample content because the
+codec is lossy. `as_planar_view` gives the original untagged view. Odd 4:2:0
+frames retain their individual floor-sized chroma planes through `Picture::plane`.
+
+For packed RGB decoding through zencodec, provide an external packed `FrameInfo`
+with `CoolChicDecodeJob::with_frame_info`. In video it must match every frame.
+`probe` reports the depth stored in the bitstream and leaves embedded color
+facts empty. `output_info` and the resulting pixels report the supplied active
+format. HDR metadata and provenance travel with the resulting pixel views.
+
 ## zencodec API
 
 With `zencodec,encoder`, use the public `codec::CoolChicEncoderConfig` rather than the
@@ -178,10 +216,11 @@ SSIM2/zensim target. Nonfinite q is rejected. Generic effort clamps to 0–10 an
 `2000 + 2000*effort` training iterations. Explicit lambda/iteration setters clear the
 corresponding generic setting. Quantization and RDOQ run in addition to that budget.
 
-Encode metadata has no container carrier. The encoder bakes the supplied orientation once
-before training, then drops metadata. The bridge accepts sRGB8 input. The decoder assumes full-range sRGB for RGB streams (there
-is no color carrier); it refuses YUV. Source bit depth is reported separately while 9–16-bit
-samples are scaled to full-range RGB16 with nearest integer rounding.
+The bridge encoder accepts sRGB8 and bakes the supplied orientation once
+before training. Use the native planar encoder for HDR input. The bridge
+decoder keeps the conventional sRGB output for RGB8. At 9–16 bits it defaults
+to an untagged format with the original right-aligned sample codes. Use the
+native decoder for YUV.
 
 `just codec-encode input.rgb width height output.cool` demonstrates the public trait API
 on packed raw RGB8 sRGB input at minimum effort. `just codec-test` exercises trait contracts,

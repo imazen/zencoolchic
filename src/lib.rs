@@ -28,6 +28,7 @@ mod expgolomb;
 pub mod header;
 mod latent;
 mod nn;
+mod pixel_info;
 mod rangecoder;
 mod scale_table;
 mod simd;

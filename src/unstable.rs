@@ -1,11 +1,13 @@
 //! Experimental encoder entry points. **Not covered by semver**: the encoder API is still
 //! being designed and will go through review before release.
 
+use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use zenpixels::{
-    ChromaSiting, ColorSpace, PixelFormat, PixelView, PlanarView, PlaneView, SampleType,
+    ChromaSiting, ColorSpace, FrameInfo, PixelFormat, PixelView, PlanarInfo, PlanarView, PlaneView,
+    SampleType, SignalInfo,
 };
 
 use crate::train::config::{self, Arch};
@@ -191,6 +193,22 @@ pub fn encode_planar(
     encode_planar_with_stop(data_type, bitdepth, planes, opt, log, &enough::Unstoppable)
 }
 
+/// Encode planar codes and return the declaration to keep alongside the stream.
+///
+/// The bitstream carries sample depth and subsampling. Keep the returned
+/// `FrameInfo` for color and HDR interpretation on decode.
+pub fn encode_planar_with_info(
+    frame: PlanarView<'_>,
+    opt: &TrainOptions,
+    log: &mut dyn FnMut(String),
+) -> crate::Result<(EncodeReport, FrameInfo<'static>)> {
+    let (data_type, bitdepth, planes) = planar_samples(&frame)?;
+    let info = external_planar_info(&frame, data_type, bitdepth)?;
+    let report =
+        encode_planar_with_stop(data_type, bitdepth, planes, opt, log, &enough::Unstoppable)?;
+    Ok((report, info))
+}
+
 /// Encodes a planar frame: `planes` follow `frame_data_type` layout — three
 /// full-resolution planes for `Rgb`/`Yuv444`, or a full-resolution luma plane
 /// followed by two half-resolution chroma planes for `Yuv420` (which requires
@@ -243,7 +261,7 @@ fn legacy_planes<'a>(
     ])
 }
 
-fn planar_input<'a>(
+fn planar_samples<'a>(
     frame: &PlanarView<'a>,
 ) -> crate::Result<(FrameDataType, u8, [PlaneView<'a>; 3])> {
     let [_, _, _] = frame.planes() else {
@@ -290,7 +308,20 @@ fn planar_input<'a>(
     }
     let (x, y) = frame.crop_origin();
     if !frame.orientation().is_identity()
-        || frame.hdr_ref().is_some()
+        || (data_type == FrameDataType::Yuv420 && (!x.is_multiple_of(2) || !y.is_multiple_of(2)))
+    {
+        return Err(Error::InvalidArgument(
+            "pending orientation or off-grid chroma crop",
+        ));
+    }
+    Ok((data_type, bitdepth, planes))
+}
+
+fn planar_input<'a>(
+    frame: &PlanarView<'a>,
+) -> crate::Result<(FrameDataType, u8, [PlaneView<'a>; 3])> {
+    let (data_type, bitdepth, planes) = planar_samples(frame)?;
+    if frame.hdr_ref().is_some()
         || frame.origin().is_some()
         || frame.matrix_coefficients().is_some()
         || frame.effective_range().is_some_and(|range| {
@@ -303,13 +334,34 @@ fn planar_input<'a>(
         || frame
             .color()
             .is_some_and(|color| data_type != FrameDataType::Rgb || *color != ColorSpace::SRGB)
-        || (data_type == FrameDataType::Yuv420 && (!x.is_multiple_of(2) || !y.is_multiple_of(2)))
     {
         return Err(Error::InvalidArgument(
-            "unsupported planar color metadata or geometry",
+            "use encode_planar_with_info for external color metadata",
         ));
     }
     Ok((data_type, bitdepth, planes))
+}
+
+fn external_planar_info(
+    frame: &PlanarView<'_>,
+    data_type: FrameDataType,
+    bitdepth: u8,
+) -> crate::Result<FrameInfo<'static>> {
+    let formats = crate::decode::plane_formats(data_type, u32::from(bitdepth), SampleType::U16)
+        .ok_or(Error::InvalidArgument("planar sample precision"))?;
+    let planar = PlanarInfo::new(Cow::Owned(formats.to_vec()))
+        .with_crop_origin(frame.crop_origin())
+        .with_chroma_siting(frame.chroma_siting())
+        .with_color(frame.color().cloned().map(Cow::Owned))
+        .with_matrix_coefficients(frame.matrix_coefficients())
+        .with_range_override(frame.range_override())
+        .with_alpha_override(frame.alpha_override());
+    crate::pixel_info::check_planar_info(&planar, data_type, u32::from(bitdepth))?;
+    Ok(
+        FrameInfo::new(frame.width(), frame.height(), SignalInfo::Planar(planar))
+            .with_hdr(frame.hdr())
+            .with_origin(frame.origin().cloned().map(Cow::Owned)),
+    )
 }
 
 pub(crate) fn rgb_planes(pixels: &PixelView<'_>) -> crate::Result<[Vec<u16>; 3]> {
@@ -584,6 +636,53 @@ pub fn encode_planar_video(
         log,
         &enough::Unstoppable,
     )
+}
+
+/// Encode planar video and return an out-of-band declaration for each frame in
+/// display order. The declarations are needed to reconstruct the color meanings.
+pub fn encode_planar_video_with_info(
+    frames: &[PlanarView<'_>],
+    intra_pos: &[u32],
+    p_pos: &[u32],
+    opt: &TrainOptions,
+    vopt: &mut VideoOptions<'_>,
+    log: &mut dyn FnMut(String),
+) -> crate::Result<(VideoReport, Vec<FrameInfo<'static>>)> {
+    let (data_type, bitdepth, _) = planar_samples(
+        frames
+            .first()
+            .ok_or(Error::InvalidArgument("expected at least one video frame"))?,
+    )?;
+    let mut infos = Vec::new();
+    let mut inputs = Vec::new();
+    infos
+        .try_reserve_exact(frames.len())
+        .map_err(|_| Error::LimitExceeded("memory"))?;
+    inputs
+        .try_reserve_exact(frames.len())
+        .map_err(|_| Error::LimitExceeded("memory"))?;
+    for frame in frames {
+        let (kind, depth, planes) = planar_samples(frame)?;
+        if (kind, depth) != (data_type, bitdepth) {
+            return Err(Error::InvalidArgument(
+                "video frame layout or precision changed",
+            ));
+        }
+        infos.push(external_planar_info(frame, kind, depth)?);
+        inputs.push(planes);
+    }
+    let report = encode_video_planes(
+        data_type,
+        bitdepth,
+        &inputs,
+        intra_pos,
+        p_pos,
+        opt,
+        vopt,
+        log,
+        &enough::Unstoppable,
+    )?;
+    Ok((report, infos))
 }
 
 /// [`encode_video`] with cooperative cancellation checked between training

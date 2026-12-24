@@ -85,6 +85,50 @@ impl Picture {
         zenpixels::PlanarView::new(self.width, self.height, &planes).map_err(|_| error)
     }
 
+    /// Borrow the decoded planes with an explicitly supplied out-of-band declaration.
+    ///
+    /// The declaration must match the stored dimensions, component roles,
+    /// packing and chroma grid. Color and HDR metadata are attached as
+    /// supplied, with no conversion or claim that they were in the stream.
+    pub fn as_planar_view_with_info<'a>(
+        &'a self,
+        info: &'a zenpixels::FrameInfo<'_>,
+    ) -> Result<zenpixels::PlanarView<'a>> {
+        crate::pixel_info::check_frame_info(info, self.width, self.height)?;
+        let declaration = info.planar_info().ok_or(Error::InvalidArgument(
+            "expected an external planar declaration",
+        ))?;
+        crate::pixel_info::check_planar_info(declaration, self.data_type, self.bitdepth)?;
+        let view = self.as_planar_view()?;
+        let expected = view.planes().iter().map(zenpixels::PlaneView::format);
+        if !expected.eq(declaration.planes.iter().copied()) {
+            return Err(Error::InvalidArgument(
+                "external plane formats differ from decoded planes",
+            ));
+        }
+        let mut view = zenpixels::PlanarView::new_with_crop_origin(
+            self.width,
+            self.height,
+            declaration.crop_origin,
+            declaration.chroma_siting,
+            view.planes(),
+        )
+        .map_err(|_| Error::InvalidArgument("external planar geometry"))?;
+        if let Some(color) = declaration.color.as_deref() {
+            view = view.with_color_ref(color);
+        }
+        if let Some(matrix) = declaration.matrix_coefficients {
+            view = view.with_matrix_coefficients(matrix);
+        }
+        if let Some(range) = declaration.range_override {
+            view = view.with_range_override(range);
+        }
+        if let Some(origin) = info.origin.as_deref() {
+            view = view.with_origin(origin);
+        }
+        Ok(view.with_hdr_ref(&info.hdr))
+    }
+
     /// Interleaved 8-bit RGB, for 8-bit RGB pictures.
     pub fn to_rgb8(&self) -> Option<Vec<u8>> {
         if self.data_type != FrameDataType::Rgb || self.bitdepth != 8 {

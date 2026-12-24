@@ -11,11 +11,15 @@ fn fixture(kind: FrameDataType, depth: u32) -> Vec<u8> {
 }
 
 fn fixture_at(kind: FrameDataType, depth: u32, h: u32, w: u32) -> Vec<u8> {
+    fixture_with_bias(kind, depth, h, w, [0.125, 0.333, 0.722])
+}
+
+fn fixture_with_bias(kind: FrameDataType, depth: u32, h: u32, w: u32, bias: [f32; 3]) -> Vec<u8> {
     let mut h = crate::train::config::header(crate::train::config::Arch::Low, h, w);
     let a = crate::decode::arch(&h).unwrap();
     let shape = crate::train::Shape::new(&h, &a).unwrap();
     let mut p = shape.zero_params(&h, &a);
-    p.out_transform.b.copy_from_slice(&[0.125, 0.333, 0.722]);
+    p.out_transform.b.copy_from_slice(&bias);
     let mut q = crate::train::quantize::NnQuant {
         shift: [Some([0, 0]); 4],
         ..Default::default()
@@ -187,14 +191,19 @@ fn trait_decode_matches_native_and_u16_negotiation() {
                 .collect();
             assert_eq!(wide.pixels().as_contiguous_bytes().unwrap(), want);
         } else {
-            assert_eq!(out.pixels().format(), &PixelFormat::RGB16_SRGB);
-            let max = (1u64 << depth) - 1;
+            let pixels = out.pixels();
+            assert!(matches!(
+                pixels.format().color(),
+                ColorSpace::Untagged { .. }
+            ));
+            let packing = if depth == 16 {
+                BitPacking::Full
+            } else {
+                BitPacking::U10_LSB
+            };
+            assert_eq!(pixels.format().layout().packing(), packing);
             let expected: Vec<u8> = (0..12)
-                .flat_map(|i| {
-                    native.planes.iter().flat_map(move |p| {
-                        (((u64::from(p[i]) * 65535 + max / 2) / max) as u16).to_ne_bytes()
-                    })
-                })
+                .flat_map(|i| native.planes.iter().flat_map(move |p| p[i].to_ne_bytes()))
                 .collect();
             assert_eq!(out.pixels().as_contiguous_bytes().unwrap(), expected);
             assert!(expected.iter().any(|&b| b != 0));
@@ -840,14 +849,170 @@ fn animation_keeps_high_precision_when_the_first_frame_is_rgb8() {
     let first = dec.render_next_frame(None).unwrap().unwrap();
     assert_eq!(first.pixels().format(), &PixelFormat::RGB8_SRGB);
     let second = dec.render_next_frame(None).unwrap().unwrap();
-    assert_eq!(second.pixels().format(), &PixelFormat::RGB16_SRGB);
+    assert!(matches!(
+        second.pixels().format().color(),
+        ColorSpace::Untagged { .. }
+    ));
+    assert_eq!(
+        second.pixels().format().layout().packing(),
+        BitPacking::U10_LSB
+    );
     // Quantized constant synthesis biases are 128, 341 and 739 over 1024.
     // At 10-bit depth their codes round to 128, 341 and 738, respectively.
-    let expected = [8200, 21845, 47277];
+    let expected = [128, 341, 738];
     for y in 0..3 {
-        let row = second.pixels().row_samples::<u16>(y).unwrap();
+        let row = second
+            .pixels()
+            .row_samples_with::<u16>(y, zenpixels::BitPackingAccess::PassThrough)
+            .unwrap();
         for &pixel in row.as_chunks::<3>().0 {
             assert_eq!(pixel, expected);
         }
+    }
+}
+
+#[test]
+fn hdr_rgb_bridge_keeps_codes_and_external_color_separate_from_probe() {
+    use zenpixels::{
+        BitPackingAccess, Cicp, ColorOrigin, ContentLightLevel, DiffuseWhite, HdrMetadata, HlgMode,
+        MasteringDisplay, Primaries, SignalInfo, SignalRange, Transfer,
+    };
+
+    let bytes = fixture_with_bias(FrameDataType::Rgb, 10, 3, 4, [0.0, 1023.0 / 1024.0, 1.0]);
+    let expected = [0, 1022, 1023];
+    let check_words = |pixels: &PixelView<'_>| {
+        assert_eq!(pixels.format().layout().packing(), BitPacking::U10_LSB);
+        for y in 0..pixels.height() {
+            let samples = pixels
+                .row_samples_with::<u16>(y, BitPackingAccess::PassThrough)
+                .unwrap();
+            for &pixel in samples.as_chunks::<3>().0 {
+                assert_eq!(pixel, expected);
+            }
+        }
+    };
+    let mut video = VideoHeader {
+        n_frames: 2,
+        intra_pos: vec![0, 1],
+        p_pos: vec![],
+    }
+    .to_bytes();
+    let (_, body) = VideoHeader::parse(&bytes).unwrap();
+    let (frame, payload) = FrameHeader::parse(body).unwrap();
+    for display in 0..2 {
+        let mut frame = frame.clone();
+        frame.display_index = display;
+        video.extend(frame.to_bytes());
+        video.extend_from_slice(payload);
+    }
+
+    let job = CoolChicDecoderConfig.job();
+    let untagged = job
+        .clone()
+        .decoder(Cow::Borrowed(&bytes), &[PixelFormat::RGB16_SRGB])
+        .unwrap()
+        .decode()
+        .unwrap();
+    assert!(matches!(
+        untagged.pixels().format().color(),
+        ColorSpace::Untagged { .. }
+    ));
+    assert_eq!(untagged.pixels().format().range(), None);
+    check_words(&untagged.pixels());
+
+    let hdr = HdrMetadata::new(
+        Some(ContentLightLevel::new(1327, 411)),
+        Some(MasteringDisplay::new(
+            [[0.708, 0.292], [0.170, 0.797], [0.131, 0.046]],
+            [0.3127, 0.3290],
+            4000.0,
+            0.005,
+        )),
+    );
+    for (transfer, expected_cicp) in [(Transfer::Pq, 16), (Transfer::Hlg(HlgMode::Scene), 18)] {
+        let format = PixelFormat::new(
+            SampleLayout::RGB16
+                .try_with_packing(BitPacking::U10_LSB)
+                .unwrap(),
+            ColorSpace::rgb(
+                Primaries::Bt2020,
+                transfer,
+                SignalRange::Full,
+                AlphaMode::None,
+                Some(DiffuseWhite::BT2408),
+            ),
+        )
+        .unwrap();
+        let info = FrameInfo::new(4, 3, SignalInfo::Packed(Cow::Owned(format.clone())))
+            .with_hdr(hdr.clone())
+            .with_origin(Some(Cow::Owned(ColorOrigin::from_cicp(Cicp::SRGB))));
+        let job = job.clone().with_frame_info(info.clone());
+        let probe = job.probe(&bytes).unwrap();
+        assert_eq!(probe.source_color.bit_depth, Some(10));
+        assert_eq!(probe.source_color.cicp, None);
+        assert_eq!(probe.source_color.content_light_level, None);
+        assert_eq!(job.output_info(&bytes).unwrap().native_format, format);
+        let check = |pixels: &PixelView<'_>| {
+            check_words(pixels);
+            assert_eq!(pixels.format().primaries(), Some(Primaries::Bt2020));
+            assert_eq!(
+                pixels.format().transfer().and_then(Transfer::to_cicp),
+                Some(expected_cicp)
+            );
+            assert_eq!(pixels.format().range(), Some(SignalRange::Full));
+            assert_eq!(pixels.format().diffuse_white().unwrap().nits(), 203.0);
+            assert_eq!(
+                pixels
+                    .hdr()
+                    .content_light_level
+                    .unwrap()
+                    .max_content_light_level,
+                1327
+            );
+            assert_eq!(pixels.hdr().mastering.unwrap().min_luminance, 0.005);
+            assert_eq!(pixels.origin().unwrap().cicp(), Some(Cicp::SRGB));
+        };
+        let output = job
+            .clone()
+            .decoder(Cow::Borrowed(&bytes), &[])
+            .unwrap()
+            .decode()
+            .unwrap();
+        check(&output.pixels());
+        let mut streaming = job
+            .clone()
+            .streaming_decoder(Cow::Borrowed(&bytes), &[])
+            .unwrap();
+        check(&streaming.next_batch().unwrap().unwrap().1);
+        let mut animation = job
+            .animation_frame_decoder(Cow::Borrowed(&video), &[])
+            .unwrap();
+        check(animation.render_next_frame(None).unwrap().unwrap().pixels());
+        check(animation.render_next_frame(None).unwrap().unwrap().pixels());
+        assert!(animation.render_next_frame(None).unwrap().is_none());
+
+        let bad = FrameInfo::new(
+            4,
+            3,
+            SignalInfo::Packed(Cow::Owned(PixelFormat::RGB16_BT2100_PQ)),
+        );
+        assert!(
+            CoolChicDecoderConfig
+                .job()
+                .with_frame_info(bad)
+                .probe(&bytes)
+                .is_err()
+        );
+        assert_eq!(
+            category(
+                fast_config()
+                    .job()
+                    .encoder()
+                    .unwrap()
+                    .encode(output.pixels())
+                    .unwrap_err()
+            ),
+            RequestError::Unsupported(UnsupportedOperation::PixelFormat).into()
+        );
     }
 }

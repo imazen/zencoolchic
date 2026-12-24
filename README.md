@@ -60,6 +60,9 @@ and planar RGB or YUV through `unstable::encode_planar`. Planar input supports
 `unstable::encode_planar_video` accepts display-order planar frames.
 [Encoder details](docs/ENCODER.md) covers the input layouts and training settings.
 
+For PQ or HLG, use the planar encoder with an external zenpixels `FrameInfo`.
+Retain that declaration beside the stream to recover its color and HDR metadata.
+
 Optional `zencodec` support provides RGB probing/decoding and, with `encoder`, a public
 trainer-backed encoder configuration. See [the trait API](docs/ENCODER.md#zencodec-api)
 for cancellation, limits and the uncalibrated quality dial.
