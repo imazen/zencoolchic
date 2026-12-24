@@ -16,6 +16,16 @@ full-resolution luma and half-resolution chroma (even luma dimensions), at 8–1
 bits per sample. The 4:2:0 loss reproduces upstream's downsample-then-clamp tail
 and per-plane-sample MSE weighting; `Tune::Wasserstein` rejects 4:2:0 the way
 upstream's VGG path requires a full-resolution three-channel tensor.
+Use `encode_pixels` with a `zenpixels::PixelView` for packed sRGB8 and
+`encode_planar` or `encode_planar_video` with `zenpixels::PlanarView` for
+RGB, YUV 4:4:4 and even-sized YUV 4:2:0. These functions accept padded or banded
+rows. Planar roles determine channel order. The planes must agree on storage,
+packing and precision. Use full-width U8 for 8-bit input and right-aligned U16
+for 8–16-bit input. LSB-packed input ignores unused high bits. The legacy
+u16 slice APIs validate the whole sample value against the selected depth.
+Cool-chic carries sample codes and subsampling. Color
+metadata, signal range and chroma siting are unspecified in the stream.
+
 `TrainOptions::latent_res = Some((lo, hi))` starts the latent grids below full
 resolution (upstream `--latent_residue lo-hi`); synthesis then runs at the
 finest grid size and the output is interpolated to the image with the
@@ -136,12 +146,12 @@ Only regeneration needs the pinned upstream environment described in
 
 With `zencodec,encoder`, use the public `codec::CoolChicEncoderConfig` rather than the
 experimental raw-buffer entry point. It wraps the same trainer and writer, accepts strided
-`zenpixels::PixelSlice` RGB8 sRGB input, and implements the usual config → job → encoder flow:
+`zenpixels::PixelView` RGB8 sRGB input, and implements the usual config → job → encoder flow:
 
 ```rust,no_run
 use zencodec::encode::{EncodeJob, Encoder, EncoderConfig};
 use zencoolchic::codec::{Architecture, CoolChicEncoderConfig};
-# fn encode(pixels: zenpixels::PixelSlice<'_>) -> Result<(), Box<dyn std::error::Error>> {
+# fn encode(pixels: zenpixels::PixelView<'_>) -> Result<(), Box<dyn std::error::Error>> {
 let output = CoolChicEncoderConfig::default()
     .with_lambda(0.001)
     .with_iterations(2000)
@@ -154,10 +164,10 @@ let output = CoolChicEncoderConfig::default()
 # Ok(()) }
 ```
 
-Jobs accept `with_stop(StopToken)` and `with_limits(ResourceLimits)`. Cancellation is
+Jobs accept `with_pulse(SharedPulse)` and `with_limits(ResourceLimits)`. Cancellation is
 cooperative per iteration, quantization/RDOQ candidate, and decode grid/stage. The final
 stream is checked against `max_output_bytes` before returning it; encoding is not streaming.
-Finite working-memory caps are refused rather than silently ignored. Encoding honors the
+The encoder checks finite working-memory caps against a preflight estimate. Encoding honors the
 job threading policy: a sequential policy runs the whole encode — training pool, latent
 and warp helper fan-out — single-threaded and produces identical bytes; parallel policies
 use the ambient rayon pool. No calibrated memory/time estimates exist.
@@ -169,8 +179,7 @@ SSIM2/zensim target. Nonfinite q is rejected. Generic effort clamps to 0–10 an
 corresponding generic setting. Quantization and RDOQ run in addition to that budget.
 
 Encode metadata has no container carrier. The encoder bakes the supplied orientation once
-before training, then drops metadata. Input descriptors and color contexts that require a
-color conversion are rejected. The decoder assumes full-range sRGB for RGB streams (there
+before training, then drops metadata. The bridge accepts sRGB8 input. The decoder assumes full-range sRGB for RGB streams (there
 is no color carrier); it refuses YUV. Source bit depth is reported separately while 9–16-bit
 samples are scaled to full-range RGB16 with nearest integer rounding.
 

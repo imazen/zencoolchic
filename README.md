@@ -27,8 +27,14 @@ and tests.
 ```rust
 let data = std::fs::read("kodim14.cool")?;
 let picture = zencoolchic::decode(&data, &zencoolchic::Limits::default())?;
-let rgb = picture.to_rgb8(); // Some(interleaved RGB) for 8-bit RGB streams
+let native = picture.as_planar_view()?;
+let first_row = native.planes()[0].row_as::<u16>(0)?;
 ```
+
+The planar view borrows the original sample codes and describes their component
+roles, precision and subsampling. For odd-sized 4:2:0, use `picture.plane(index)`
+to access each stored component at its floor-sized geometry. `picture.to_rgb8()`
+returns interleaved bytes for 8-bit RGB streams.
 
 `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`.
 
@@ -48,10 +54,11 @@ The last arguments are iteration budget (minimum 2000), lambda, and architecture
 These are one-image observations, not a quality or speed calibration
 ([recorded benchmark](benchmarks/encode_cid22_1279330_2026-10-17.tsv)).
 
-Encoding YUV/10-bit input, latents starting below full resolution, and video are not
-supported; `Tune::Wasserstein` (common randomness + VGG16 perceptual loss) is available
-with supplied weights. [Encoder details](docs/ENCODER.md) covers
-settings, determinism, the training pipeline, and parity evidence.
+The experimental encoder accepts packed RGB8 through `unstable::encode_pixels`
+and planar RGB or YUV through `unstable::encode_planar`. Planar input supports
+8–16 bits per sample, including subsampled 4:2:0 at even dimensions.
+`unstable::encode_planar_video` accepts display-order planar frames.
+[Encoder details](docs/ENCODER.md) covers the input layouts and training settings.
 
 Optional `zencodec` support provides RGB probing/decoding and, with `encoder`, a public
 trainer-backed encoder configuration. See [the trait API](docs/ENCODER.md#zencodec-api)

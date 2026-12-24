@@ -34,6 +34,22 @@ fn read_u16(data: &[u8]) -> Vec<u16> {
         .collect()
 }
 
+fn native_codes(pic: &zencoolchic::Picture) -> Vec<u16> {
+    let view = pic.as_planar_view().unwrap();
+    let mut codes = Vec::new();
+    for (plane, &(w, h)) in view.planes().iter().zip(&pic.plane_dims) {
+        assert_eq!((plane.width(), plane.height()), (w, h));
+        for y in 0..h {
+            codes.extend_from_slice(plane.row_as::<u16>(y).unwrap());
+        }
+    }
+    assert_eq!(
+        codes,
+        pic.planes.iter().flatten().copied().collect::<Vec<_>>()
+    );
+    codes
+}
+
 #[test]
 fn matches_upstream_decoder() {
     for name in oracle_fixtures::cases("decoder") {
@@ -79,7 +95,7 @@ fn matches_upstream_decoder() {
             .fold(0f32, f32::max);
 
         let want_px = read_u16(&with("planes.u16"));
-        let got_px: Vec<u16> = pic.planes.iter().flatten().copied().collect();
+        let got_px = native_codes(&pic);
         assert_eq!(got_px.len(), want_px.len(), "{name}: pixel count");
         assert_eq!(pic.bitdepth as u64, meta["bitdepth"].as_u64().unwrap());
         let data_type = match pic.data_type {
@@ -149,7 +165,7 @@ fn matches_upstream_video_decoder() {
                 "video",
                 &format!("{name}.{i}.planes.u16"),
             ));
-            let got_px: Vec<u16> = pic.planes.iter().flatten().copied().collect();
+            let got_px = native_codes(pic);
             assert_eq!(got_px.len(), want_px.len(), "{name} frame {i}: pixel count");
             let fmeta = &meta["frames"][i];
             assert_eq!(pic.bitdepth as u64, fmeta["bitdepth"].as_u64().unwrap());

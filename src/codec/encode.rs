@@ -1,8 +1,11 @@
 use super::*;
+use zencodec::Pulse;
+use zencodec::animation::FrameDuration;
 use zencodec::encode::{
     AnimationFrameEncoder, EncodeCapabilities, EncodeJob, EncodeOutput, Encoder, EncoderConfig,
+    Fidelity, LossyTarget,
 };
-use zenpixels::{Cicp, PixelSlice};
+use zenpixels::Cicp;
 
 /// Upstream intra decoder architecture, ordered from most to least compute.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -85,6 +88,20 @@ impl CoolChicEncoderConfig {
         self.options.rdoq = enabled;
         self
     }
+    /// Uncalibrated monotone mapping: `lambda = 10^(-1 - 4*q/100)`, with q clamped to
+    /// 0–100. This is a codec-specific dial, not a measured perceptual-quality target.
+    /// Nonfinite inputs are rejected at encoder construction.
+    pub fn with_generic_quality(mut self, q: f32) -> Self {
+        self.quality = Some(q.clamp(0.0, 100.0));
+        if !q.is_finite() {
+            self.quality = Some(q);
+        }
+        self.options.lambda = libm::powf(10.0, -1.0 - 4.0 * q.clamp(0.0, 100.0) / 100.0);
+        self
+    }
+    pub fn generic_quality(&self) -> Option<f32> {
+        self.quality
+    }
     fn validate(&self) -> Result<(), At<CodecError>> {
         if !self.options.lambda.is_finite()
             || self.options.lambda <= 0.0
@@ -114,25 +131,21 @@ impl EncoderConfig for CoolChicEncoderConfig {
     fn format() -> ImageFormat {
         coolchic_format()
     }
-    fn supported_descriptors() -> &'static [PixelDescriptor] {
-        &[PixelDescriptor::RGB8_SRGB]
+    fn supported_pixel_formats() -> &'static [PixelFormat] {
+        static FORMATS: &[PixelFormat] = &[PixelFormat::RGB8_SRGB];
+        FORMATS
     }
     fn capabilities() -> &'static EncodeCapabilities {
         &ENCODE_CAPS
     }
-    /// Uncalibrated monotone mapping: `lambda = 10^(-1 - 4*q/100)`, with q clamped to
-    /// 0–100. This is a codec-specific dial, not a measured perceptual-quality target.
-    /// Nonfinite inputs are rejected at encoder construction.
-    fn with_generic_quality(mut self, q: f32) -> Self {
-        self.quality = Some(q.clamp(0.0, 100.0));
-        if !q.is_finite() {
-            self.quality = Some(q);
+    fn with_fidelity(self, fidelity: Fidelity) -> Self {
+        match fidelity {
+            Fidelity::Lossy(LossyTarget::CodecSpecificQuality(q)) => self.with_generic_quality(q),
+            _ => self,
         }
-        self.options.lambda = libm::powf(10.0, -1.0 - 4.0 * q.clamp(0.0, 100.0) / 100.0);
-        self
     }
-    fn generic_quality(&self) -> Option<f32> {
-        self.quality
+    fn resolved_target_fidelity(&self) -> Option<Fidelity> {
+        self.quality.map(Fidelity::codec_quality)
     }
     /// Clamp effort to 0–10, mapping to `2000 + 2000*effort` iterations. Uncalibrated.
     fn with_generic_effort(mut self, effort: i32) -> Self {
@@ -148,8 +161,9 @@ impl EncoderConfig for CoolChicEncoderConfig {
         CoolChicEncodeJob {
             config: self,
             limits: ResourceLimits::none(),
-            stop: None,
+            pulse: SharedPulse::default(),
             orientation: zencodec::Orientation::Identity,
+            bake_requested: false,
         }
     }
 }
@@ -158,34 +172,125 @@ impl EncoderConfig for CoolChicEncoderConfig {
 pub struct CoolChicEncodeJob {
     config: CoolChicEncoderConfig,
     limits: ResourceLimits,
-    stop: Option<zencodec::StopToken>,
+    pulse: SharedPulse,
     orientation: zencodec::Orientation,
+    bake_requested: bool,
+}
+
+impl CoolChicEncodeJob {
+    fn input_orientation(&self, pixels: &PixelView<'_>) -> Result<zencodec::Orientation, Error> {
+        let view = pixels.orientation();
+        if self.orientation.is_identity() || self.orientation == view {
+            Ok(view)
+        } else if view.is_identity() {
+            Ok(self.orientation)
+        } else {
+            Err(Error::InvalidArgument("conflicting input orientations"))
+        }
+    }
+}
+
+fn check_rgb8(pixels: &PixelView<'_>) -> Result<(), At<CodecError>> {
+    if *pixels.format() != PixelFormat::RGB8_SRGB
+        || pixels.hdr_ref().is_some()
+        || pixels.origin().is_some_and(|origin| {
+            origin.icc().is_some() || origin.cicp().is_some_and(|value| value != Cicp::SRGB)
+        })
+    {
+        return Err(unsupported(UnsupportedOperation::PixelFormat));
+    }
+    Ok(())
+}
+
+fn input_bytes(pixels: &PixelView<'_>) -> u64 {
+    pixels
+        .bands()
+        .map(|band| band.as_bytes().len() as u64)
+        .sum()
+}
+
+fn orient(
+    pixels: &PixelView<'_>,
+    orientation: zencodec::Orientation,
+) -> Result<Option<PixelBuf>, At<CodecError>> {
+    if orientation.is_identity() {
+        return Ok(None);
+    }
+    use zenpixels_convert::ConvertError;
+    zenpixels_convert::orient::apply_orientation(pixels, orientation)
+        .map(Some)
+        .map_err(|error| {
+            let category = if *error.error() == ConvertError::AllocationFailed {
+                ResourceError::OutOfMemory.into()
+            } else {
+                ErrorCategory::Internal(InternalKind::Bug)
+            };
+            CodecError::from_parts(Some("zencoolchic"), category, alloc::boxed::Box::new(error))
+                .start_at()
+        })
 }
 
 impl EncodeJob for CoolChicEncodeJob {
     type Error = At<CodecError>;
     type Enc = CoolChicEncoder;
+    type RowEnc = zencodec::advanced::Unsupported<Self::Error>;
     type AnimationFrameEnc = CoolChicAnimationEncoder;
-    fn with_stop(mut self, stop: zencodec::StopToken) -> Self {
-        self.stop = Some(stop);
+    fn with_pulse(mut self, pulse: SharedPulse) -> Self {
+        self.pulse = pulse;
         self
     }
     fn with_limits(mut self, limits: ResourceLimits) -> Self {
         self.limits = limits;
         self
     }
-    fn with_metadata(mut self, meta: zencodec::Metadata) -> Self {
+    fn try_set_orientation_mode(
+        &mut self,
+        mode: zencodec::encode::EncodeOrientation,
+    ) -> Result<(), UnsupportedOperation> {
+        if mode != zencodec::encode::EncodeOrientation::Bake {
+            return Err(UnsupportedOperation::EncodeOrientation);
+        }
+        self.bake_requested = true;
+        Ok(())
+    }
+
+    fn try_set_metadata_policy(
+        &mut self,
+        meta: zencodec::Metadata,
+        _: zencodec::MetadataPolicy,
+    ) -> Result<(), alloc::boxed::Box<dyn core::error::Error + Send + Sync>> {
+        let orientation = meta.orientation;
+        if !meta
+            .with_orientation(zencodec::Orientation::Identity)
+            .is_empty()
+            || (!self.bake_requested && !orientation.is_identity())
+        {
+            return Err(alloc::boxed::Box::new(
+                UnsupportedOperation::MetadataRetention,
+            ));
+        }
+        self.orientation = orientation;
+        Ok(())
+    }
+
+    fn with_unfiltered_metadata(mut self, meta: zencodec::Metadata) -> Self {
         self.orientation = meta.orientation;
         self
     }
     fn encoder(self) -> Result<Self::Enc, Self::Error> {
         self.config.validate()?;
-        self.stop.check().map_err(Error::from)?;
+        self.pulse.check().map_err(Error::from)?;
         Ok(CoolChicEncoder { job: self })
+    }
+    fn row_encoder(
+        self,
+        _: &zencodec::encode::EncodeDeclaration,
+    ) -> Result<Self::RowEnc, Self::Error> {
+        Err(unsupported(UnsupportedOperation::RowLevelEncode))
     }
     fn animation_frame_encoder(self) -> Result<Self::AnimationFrameEnc, Self::Error> {
         self.config.validate()?;
-        self.stop.check().map_err(Error::from)?;
+        self.pulse.check().map_err(Error::from)?;
         Ok(CoolChicAnimationEncoder {
             job: self,
             frames: Vec::new(),
@@ -205,23 +310,13 @@ impl Encoder for CoolChicEncoder {
     fn reject(op: UnsupportedOperation) -> Self::Error {
         unsupported(op)
     }
-    fn encode(self, pixels: PixelSlice<'_>) -> Result<EncodeOutput, Self::Error> {
+    fn encode(self, pixels: PixelView<'_>) -> Result<EncodeOutput, Self::Error> {
         let l = &self.job.limits;
-        self.job.stop.check().map_err(Error::from)?;
-        if pixels.descriptor() != PixelDescriptor::RGB8_SRGB
-            || pixels.color_context().is_some_and(|c| {
-                c.icc.is_some()
-                    || c.cicp.is_some_and(|v| v != Cicp::SRGB)
-                    || c.diffuse_white.is_some()
-            })
-        {
-            return Err(unsupported(UnsupportedOperation::PixelFormat));
-        }
-        let (input_width, input_height) = (pixels.width(), pixels.rows());
-        let (width, height) = self
-            .job
-            .orientation
-            .output_dimensions(input_width, input_height);
+        self.job.pulse.check().map_err(Error::from)?;
+        check_rgb8(&pixels)?;
+        let (input_width, input_height) = (pixels.width(), pixels.height());
+        let orientation = self.job.input_orientation(&pixels)?;
+        let (width, height) = orientation.output_dimensions(input_width, input_height);
         if width == 0 || height == 0 || width > 16383 || height > 16383 {
             return Err(Error::InvalidArgument("dimensions must be 1..=16383").into());
         }
@@ -229,27 +324,11 @@ impl Encoder for CoolChicEncoder {
         l.check_frames(1).map_err(limit)?;
         l.check_total_pixels(u64::from(width) * u64::from(height))
             .map_err(limit)?;
-        l.check_input_size(pixels.as_strided_bytes().len() as u64)
-            .map_err(limit)?;
+        l.check_input_size(input_bytes(&pixels)).map_err(limit)?;
         if l.max_output_bytes == Some(0) {
             l.check_output_size(1).map_err(limit)?;
         }
         check_encode_budget(l, self.job.config.options.arch, width, height, 1)?;
-        // Borrow tightly packed inputs; gather only logical rows for strided input.
-        let oriented;
-        let pixels = if self.job.orientation.is_identity() {
-            pixels
-        } else {
-            oriented = zenpixels_convert::orient::apply_orientation(pixels, self.job.orientation);
-            oriented.as_slice()
-        };
-        let rgb = pixels.contiguous_bytes();
-        let stop = self
-            .job
-            .stop
-            .as_ref()
-            .map(|s| s as &dyn Stop)
-            .unwrap_or(&enough::Unstoppable);
         // A sequential threading policy runs the encode on one thread: the
         // scoped override makes every training pool single-threaded (output
         // bytes are identical — decomposition is thread-count independent).
@@ -266,17 +345,17 @@ impl Encoder for CoolChicEncoder {
         } else {
             Some(crate::latent::SequentialThreads::install())
         };
-        let report = crate::unstable::encode_rgb8_with_stop(
-            &rgb,
-            width,
-            height,
+        let oriented = orient(&pixels, orientation)?;
+        let pixels = oriented.as_ref().map_or(pixels, PixelBuf::as_view);
+        let report = crate::unstable::encode_pixels_with_stop(
+            pixels,
             &self.job.config.options,
             &mut |_| {},
-            stop,
+            &self.job.pulse,
         )?;
         l.check_output_size(report.bitstream.len() as u64)
             .map_err(limit)?;
-        stop.check().map_err(Error::from)?;
+        self.job.pulse.check().map_err(Error::from)?;
         Ok(EncodeOutput::new(report.bitstream, coolchic_format()))
     }
 }
@@ -332,7 +411,7 @@ impl Stop for Or<'_> {
 /// per-frame durations are accepted and dropped.
 pub struct CoolChicAnimationEncoder {
     job: CoolChicEncodeJob,
-    frames: Vec<Vec<Vec<u16>>>,
+    frames: Vec<[Vec<u16>; 3]>,
     dims: Option<(u32, u32)>,
     input_bytes: u64,
 }
@@ -344,27 +423,17 @@ impl AnimationFrameEncoder for CoolChicAnimationEncoder {
     }
     fn push_frame(
         &mut self,
-        pixels: PixelSlice<'_>,
-        _duration_ms: u32,
-        stop: Option<&dyn Stop>,
-    ) -> Result<(), Self::Error> {
-        self.job.stop.check().map_err(Error::from)?;
+        pixels: PixelView<'_>,
+        _duration: FrameDuration,
+        stop: Option<&dyn Pulse>,
+    ) -> Result<FrameDuration, Self::Error> {
+        self.job.pulse.check().map_err(Error::from)?;
         if let Some(s) = stop {
             s.check().map_err(Error::from)?;
         }
-        if pixels.descriptor() != PixelDescriptor::RGB8_SRGB
-            || pixels.color_context().is_some_and(|c| {
-                c.icc.is_some()
-                    || c.cicp.is_some_and(|v| v != Cicp::SRGB)
-                    || c.diffuse_white.is_some()
-            })
-        {
-            return Err(unsupported(UnsupportedOperation::PixelFormat));
-        }
-        let (width, height) = self
-            .job
-            .orientation
-            .output_dimensions(pixels.width(), pixels.rows());
+        check_rgb8(&pixels)?;
+        let orientation = self.job.input_orientation(&pixels)?;
+        let (width, height) = orientation.output_dimensions(pixels.width(), pixels.height());
         if width == 0 || height == 0 || width > 16383 || height > 16383 {
             return Err(Error::InvalidArgument("dimensions must be 1..=16383").into());
         }
@@ -374,8 +443,7 @@ impl AnimationFrameEncoder for CoolChicAnimationEncoder {
                     Error::InvalidArgument("animation frames must share dimensions").into(),
                 );
             }
-            Some(_) => {}
-            None => self.dims = Some((width, height)),
+            _ => {}
         }
         let l = &self.job.limits;
         l.check_dimensions(width, height).map_err(limit)?;
@@ -383,37 +451,26 @@ impl AnimationFrameEncoder for CoolChicAnimationEncoder {
             .map_err(limit)?;
         l.check_total_pixels(u64::from(width) * u64::from(height) * (self.frames.len() as u64 + 1))
             .map_err(limit)?;
-        self.input_bytes += pixels.as_strided_bytes().len() as u64;
-        l.check_input_size(self.input_bytes).map_err(limit)?;
-        let oriented;
-        let pixels = if self.job.orientation.is_identity() {
-            pixels
-        } else {
-            oriented = zenpixels_convert::orient::apply_orientation(pixels, self.job.orientation);
-            oriented.as_slice()
-        };
-        let rgb = pixels.contiguous_bytes();
-        let npix = width as usize * height as usize;
-        self.frames.push(
-            (0..3)
-                .map(|c| (0..npix).map(|i| rgb[3 * i + c] as u16).collect())
-                .collect(),
-        );
-        Ok(())
+        let new_input_bytes = self
+            .input_bytes
+            .checked_add(input_bytes(&pixels))
+            .ok_or(Error::LimitExceeded("input bytes"))?;
+        l.check_input_size(new_input_bytes).map_err(limit)?;
+        let oriented = orient(&pixels, orientation)?;
+        let pixels = oriented.as_ref().map_or(pixels, PixelBuf::as_view);
+        let frame = crate::unstable::rgb_planes(&pixels)?;
+        self.frames.push(frame);
+        self.dims = Some((width, height));
+        self.input_bytes = new_input_bytes;
+        Ok(FrameDuration::from_millis(0))
     }
-    fn finish(self, stop: Option<&dyn Stop>) -> Result<EncodeOutput, Self::Error> {
+    fn finish(self, stop: Option<&dyn Pulse>) -> Result<EncodeOutput, Self::Error> {
         let n = self.frames.len() as u32;
         if n == 0 {
             return Err(Error::InvalidArgument("animation encode needs at least one frame").into());
         }
-        let job_stop = self
-            .job
-            .stop
-            .as_ref()
-            .map(|s| s as &dyn Stop)
-            .unwrap_or(&enough::Unstoppable);
-        let call_stop = stop.unwrap_or(&enough::Unstoppable);
-        let stop = Or(job_stop, call_stop);
+        let call_stop: &dyn Stop = stop.map_or(&enough::Unstoppable, |pulse| pulse as &dyn Stop);
+        let stop = Or(&self.job.pulse, call_stop);
         // A sequential threading policy runs the encode on one thread: the
         // scoped override makes every training pool single-threaded (output
         // bytes are identical — decomposition is thread-count independent).

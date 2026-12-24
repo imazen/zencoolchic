@@ -13,7 +13,8 @@
 //!
 //! Cool-chic has **no magic number**. Registration detects the eight-byte single-image
 //! video header, a heuristic which can collide with unrelated data. Always validate headers.
-//! Only one RGB I-frame is accepted here. YUV and video are rejected, never labelled RGB.
+//! One-shot and row decode accept a single RGB I-frame. The animation decoder accepts RGB video.
+//! Use the native planar decoder for YUV streams.
 //! RGB streams have no color carrier; output assumes full-range sRGB, as the RGB8 encoder
 //! requires. RGB 9–16-bit samples are scaled to full-range RGB16 with nearest integer
 //! rounding (source precision is recorded in `ImageInfo`). No HDR transfer is inferred.
@@ -21,7 +22,7 @@
 //! The codec needs the whole image at once: the pull/streaming executor decodes fully at
 //! construction and yields row batches of the result, and push decode copies the one-shot
 //! output to the sink. Animation decode is lazy in coding order and yields display-order
-//! frames (only RGB — `PixelDescriptor` cannot carry subsampled YUV); decoded frames stay
+//! frames (only RGB — `PixelFormat` cannot carry subsampled YUV); decoded frames stay
 //! resident as P/B references, so long videos keep video-decoder memory.
 //! Animation encode buffers `push_frame` RGB8 planes and trains the whole
 //! video on `finish` with upstream's `intra_pos 0`, `p_pos <last>` GOP;
@@ -47,15 +48,16 @@ use enough::Stop;
 use whereat::{At, ErrorAtExt};
 #[cfg(feature = "encoder")]
 use zencodec::UnsupportedOperation;
+use zencodec::advanced::ImageFormatDefinition;
 use zencodec::decode::{
     Decode, DecodeCapabilities, DecodeJob, DecodeOutput, DecodeRowSink, DecoderConfig, OutputInfo,
 };
-use zencodec::{
-    CategorizedError, CodecError, ErrorCategory, ImageError, ImageFormat, ImageFormatDefinition,
-    ImageInfo, InvalidKind, LimitKind, RequestError, ResourceError, ResourceLimits,
-    UnsupportedImageKind,
+use zencodec::errors::{
+    CategorizedError, CodecError, CodecIoKind, ErrorCategory, ImageError, InternalKind,
+    InvalidKind, LimitKind, RequestError, ResourceError, UnsupportedImageKind,
 };
-use zenpixels::{PixelBuffer, PixelDescriptor, PixelSlice};
+use zencodec::{ImageFormat, ImageInfo, ResourceLimits, SharedPulse};
+use zenpixels::{PixelBuf, PixelFormat, PixelView};
 
 impl CategorizedError for Error {
     fn codec_name(&self) -> Option<&'static str> {
@@ -134,11 +136,10 @@ pub struct CoolChicDecoderConfig;
 #[derive(Clone, Default)]
 pub struct CoolChicDecodeJob {
     limits: ResourceLimits,
-    stop: Option<zencodec::StopToken>,
+    pulse: SharedPulse,
 }
 
-static DECODE_DESCRIPTORS: &[PixelDescriptor] =
-    &[PixelDescriptor::RGB8_SRGB, PixelDescriptor::RGB16_SRGB];
+static DECODE_FORMATS: &[PixelFormat] = &[PixelFormat::RGB8_SRGB, PixelFormat::RGB16_SRGB];
 static DECODE_CAPS: DecodeCapabilities = DecodeCapabilities::new()
     .with_cheap_probe(true)
     .with_stop(true)
@@ -155,8 +156,8 @@ impl DecoderConfig for CoolChicDecoderConfig {
         static FORMATS: [ImageFormat; 1] = [ImageFormat::Custom(&COOLCHIC_FORMAT_DEFINITION)];
         &FORMATS
     }
-    fn supported_descriptors() -> &'static [PixelDescriptor] {
-        DECODE_DESCRIPTORS
+    fn supported_pixel_formats() -> &'static [PixelFormat] {
+        DECODE_FORMATS
     }
     fn capabilities() -> &'static DecodeCapabilities {
         &DECODE_CAPS
@@ -171,10 +172,10 @@ fn check_decode_budget(
     h: &CoolChicHeader,
     inter: bool,
     n_frames: u64,
-    descriptor: PixelDescriptor,
+    format: &PixelFormat,
 ) -> Result<(), At<CodecError>> {
     if limits.max_memory_bytes.is_some() {
-        let bpp = if descriptor == PixelDescriptor::RGB16_SRGB {
+        let bpp = if *format == PixelFormat::RGB16_SRGB {
             6
         } else {
             3
@@ -187,7 +188,7 @@ fn check_decode_budget(
 
 impl CoolChicDecodeJob {
     fn headers(&self, data: &[u8]) -> Result<(FrameHeader, CoolChicHeader), At<CodecError>> {
-        self.stop.check().map_err(Error::from)?;
+        self.pulse.check().map_err(Error::from)?;
         self.limits
             .check_input_size(data.len() as u64)
             .map_err(limit)?;
@@ -223,11 +224,11 @@ fn info(f: &FrameHeader, h: &CoolChicHeader) -> ImageInfo {
         .with_channel_count(3)
 }
 
-fn native_descriptor(bitdepth: u32) -> PixelDescriptor {
+fn native_format(bitdepth: u32) -> PixelFormat {
     if bitdepth == 8 {
-        PixelDescriptor::RGB8_SRGB
+        PixelFormat::RGB8_SRGB
     } else {
-        PixelDescriptor::RGB16_SRGB
+        PixelFormat::RGB16_SRGB
     }
 }
 
@@ -236,8 +237,8 @@ impl<'a> DecodeJob<'a> for CoolChicDecodeJob {
     type Dec = CoolChicDecoder<'a>;
     type StreamDec = CoolChicStreamDecoder;
     type AnimationFrameDec = CoolChicAnimationDecoder;
-    fn with_stop(mut self, stop: zencodec::StopToken) -> Self {
-        self.stop = Some(stop);
+    fn with_pulse(mut self, pulse: SharedPulse) -> Self {
+        self.pulse = pulse;
         self
     }
     fn with_limits(mut self, limits: ResourceLimits) -> Self {
@@ -253,27 +254,27 @@ impl<'a> DecodeJob<'a> for CoolChicDecodeJob {
         Ok(OutputInfo::full_decode(
             h.img_size[1],
             h.img_size[0],
-            native_descriptor(f.bitdepth),
+            native_format(f.bitdepth),
         ))
     }
     fn decoder(
         self,
         data: Cow<'a, [u8]>,
-        preferred: &[PixelDescriptor],
+        preferred: &[PixelFormat],
     ) -> Result<Self::Dec, Self::Error> {
         let (f, h) = self.headers(&data)?;
-        let native = native_descriptor(f.bitdepth);
-        let available: &[PixelDescriptor] = if f.bitdepth == 8 {
-            DECODE_DESCRIPTORS
+        let native = native_format(f.bitdepth);
+        let available: &[PixelFormat] = if f.bitdepth == 8 {
+            DECODE_FORMATS
         } else {
-            &[native]
+            core::slice::from_ref(&native)
         };
-        let descriptor =
+        let format =
             zencodec::decode::negotiate_pixel_format(preferred, available).unwrap_or(native);
-        check_decode_budget(&self.limits, &h, false, 1, descriptor)?;
+        check_decode_budget(&self.limits, &h, false, 1, &format)?;
         let bytes = u64::from(h.img_size[0])
             * u64::from(h.img_size[1])
-            * if descriptor == PixelDescriptor::RGB8_SRGB {
+            * if format == PixelFormat::RGB8_SRGB {
                 3
             } else {
                 6
@@ -282,29 +283,17 @@ impl<'a> DecodeJob<'a> for CoolChicDecodeJob {
         Ok(CoolChicDecoder {
             job: self,
             data,
-            descriptor,
+            format,
             info: info(&f, &h),
         })
     }
-    fn push_decoder(
-        self,
-        data: Cow<'a, [u8]>,
-        sink: &mut dyn DecodeRowSink,
-        preferred: &[PixelDescriptor],
-    ) -> Result<OutputInfo, Self::Error> {
-        zencodec::helpers::copy_decode_to_sink(self, data, sink, preferred, |e| {
-            CodecError::from_parts(
-                Some("zencoolchic"),
-                ErrorCategory::Io(zencodec::CodecIoKind::opaque()),
-                e,
-            )
-            .start_at()
-        })
+    fn wrap_sink_error(err: zencodec::decode::SinkError) -> Self::Error {
+        sink_error(err)
     }
     fn streaming_decoder(
         self,
         data: Cow<'a, [u8]>,
-        preferred: &[PixelDescriptor],
+        preferred: &[PixelFormat],
     ) -> Result<Self::StreamDec, Self::Error> {
         // Cool-chic decodes whole pictures; the pull API is served by decoding
         // once at construction and yielding row batches of the result.
@@ -320,9 +309,9 @@ impl<'a> DecodeJob<'a> for CoolChicDecodeJob {
     fn animation_frame_decoder(
         self,
         data: Cow<'a, [u8]>,
-        preferred: &[PixelDescriptor],
+        preferred: &[PixelFormat],
     ) -> Result<Self::AnimationFrameDec, Self::Error> {
-        self.stop.check().map_err(Error::from)?;
+        self.pulse.check().map_err(Error::from)?;
         self.limits
             .check_input_size(data.len() as u64)
             .map_err(limit)?;
@@ -347,19 +336,31 @@ impl<'a> DecodeJob<'a> for CoolChicDecodeJob {
         if u64::from(width) * u64::from(height) > crate::Limits::default().max_pixels {
             return Err(Error::LimitExceeded("pixels").into());
         }
-        let native = native_descriptor(f.bitdepth);
-        let available: &[PixelDescriptor] = if f.bitdepth == 8 {
-            DECODE_DESCRIPTORS
+        let native = native_format(f.bitdepth);
+        let available: &[PixelFormat] = if f.bitdepth == 8 {
+            DECODE_FORMATS
         } else {
-            &[native]
+            core::slice::from_ref(&native)
         };
-        let descriptor =
+        let format =
             zencodec::decode::negotiate_pixel_format(preferred, available).unwrap_or(native);
         let inter = v
             .coding_structure()?
             .iter()
             .any(|sf| !sf.index_references.is_empty());
-        check_decode_budget(&self.limits, &h, inter, u64::from(v.n_frames), descriptor)?;
+        // Later frames can have higher precision than the first frame.
+        let budget_format = if v.n_frames > 1 {
+            &PixelFormat::RGB16_SRGB
+        } else {
+            &format
+        };
+        check_decode_budget(
+            &self.limits,
+            &h,
+            inter,
+            u64::from(v.n_frames),
+            budget_format,
+        )?;
         let dec = crate::decode::VideoDecoder::new(
             data.into_owned(),
             &crate::Limits {
@@ -376,31 +377,26 @@ impl<'a> DecodeJob<'a> for CoolChicDecodeJob {
         Ok(CoolChicAnimationDecoder {
             dec,
             job: self,
-            canvas: Vec::new(),
+            canvas: None,
             yield_pos: 0,
-            descriptor,
+            format,
             info: info(&f, &h),
         })
     }
 }
 
-/// One-shot RGB decoder bound to a validated header and selected output descriptor.
+/// One-shot RGB decoder bound to a validated header and selected output format.
 pub struct CoolChicDecoder<'a> {
     job: CoolChicDecodeJob,
     data: Cow<'a, [u8]>,
-    descriptor: PixelDescriptor,
+    format: PixelFormat,
     info: ImageInfo,
 }
 
 impl Decode for CoolChicDecoder<'_> {
     type Error = At<CodecError>;
     fn decode(self) -> Result<DecodeOutput, Self::Error> {
-        let stop = self
-            .job
-            .stop
-            .as_ref()
-            .map(|s| s as &dyn Stop)
-            .unwrap_or(&enough::Unstoppable);
+        let stop = &self.job.pulse;
         // Sequential threading policy → wavefront evaluation on this thread
         // only (identical output; the range coder is serial regardless).
         #[cfg(feature = "std")]
@@ -422,18 +418,11 @@ impl Decode for CoolChicDecoder<'_> {
             },
             stop,
         )?;
-        let wide = self.descriptor == PixelDescriptor::RGB16_SRGB;
+        let wide = picture.bitdepth > 8 || self.format == PixelFormat::RGB16_SRGB;
         let bytes = rgb_bytes(&picture, wide)?;
         stop.check().map_err(Error::from)?;
-        let buf = PixelBuffer::from_vec(bytes, picture.width, picture.height, self.descriptor)
-            .map_err(|e| {
-                CodecError::from_parts(
-                    Some("zencoolchic"),
-                    ErrorCategory::Internal(zencodec::InternalKind::Bug),
-                    alloc::boxed::Box::new(e),
-                )
-                .start_at()
-            })?;
+        let buf = PixelBuf::from_bytes(bytes, picture.width, picture.height, self.format)
+            .map_err(pixel_buffer_error)?;
         Ok(DecodeOutput::new(buf, self.info))
     }
 }
@@ -464,10 +453,19 @@ fn rgb_bytes(picture: &crate::decode::Picture, wide: bool) -> Result<Vec<u8>, At
     Ok(bytes)
 }
 
+fn pixel_buffer_error(e: At<zenpixels::BufferError>) -> At<CodecError> {
+    let category = if *e.error() == zenpixels::BufferError::AllocationFailed {
+        ResourceError::OutOfMemory.into()
+    } else {
+        ErrorCategory::Internal(InternalKind::Bug)
+    };
+    CodecError::from_parts(Some("zencoolchic"), category, alloc::boxed::Box::new(e)).start_at()
+}
+
 fn sink_error(e: zencodec::decode::SinkError) -> At<CodecError> {
     CodecError::from_parts(
         Some("zencoolchic"),
-        ErrorCategory::Io(zencodec::CodecIoKind::opaque()),
+        ErrorCategory::Io(CodecIoKind::opaque()),
         e,
     )
     .start_at()
@@ -477,21 +475,24 @@ fn sink_error(e: zencodec::decode::SinkError) -> At<CodecError> {
 /// are only defined whole, so construction decodes fully and `next_batch`
 /// hands out ≤64-row strips of the result.
 pub struct CoolChicStreamDecoder {
-    buf: PixelBuffer,
+    buf: PixelBuf,
     info: ImageInfo,
     next_row: u32,
 }
 
 impl zencodec::decode::StreamingDecode for CoolChicStreamDecoder {
     type Error = At<CodecError>;
-    fn next_batch(&mut self) -> Result<Option<(u32, PixelSlice<'_>)>, Self::Error> {
+    fn next_batch(&mut self) -> Result<Option<(u32, PixelView<'_>)>, Self::Error> {
         if self.next_row >= self.buf.height() {
             return Ok(None);
         }
         let y = self.next_row;
         let rows = (self.buf.height() - y).min(64);
         self.next_row = y + rows;
-        Ok(Some((y, self.buf.rows(y, rows).erase())))
+        Ok(Some((
+            y,
+            self.buf.sub_rows(y, rows).map_err(pixel_buffer_error)?,
+        )))
     }
     fn info(&self) -> &ImageInfo {
         &self.info
@@ -500,14 +501,14 @@ impl zencodec::decode::StreamingDecode for CoolChicStreamDecoder {
 
 /// Animation decoder over a Cool-chic video stream. Frames are decoded lazily
 /// in coding order and yielded in display order; decoded frames stay resident
-/// as P/B references. YUV frames are refused when reached — `PixelDescriptor`
-/// has no subsampled-YUV carrier — and frame sizes may differ.
+/// as P/B references. RGB frames may differ in size or sample precision.
+/// Use the native video decoder for YUV frames.
 pub struct CoolChicAnimationDecoder {
     dec: crate::decode::VideoDecoder<Vec<u8>>,
     job: CoolChicDecodeJob,
-    canvas: Vec<u8>,
+    canvas: Option<PixelBuf>,
     yield_pos: usize,
-    descriptor: PixelDescriptor,
+    format: PixelFormat,
     info: ImageInfo,
 }
 
@@ -524,14 +525,14 @@ impl zencodec::decode::AnimationFrameDecoder for CoolChicAnimationDecoder {
     }
     fn render_next_frame(
         &mut self,
-        stop: Option<&dyn Stop>,
+        stop: Option<&dyn zencodec::Pulse>,
     ) -> Result<Option<zencodec::decode::AnimationFrame<'_>>, Self::Error> {
         let i = self.yield_pos;
         if i >= self.dec.n_frames() {
             return Ok(None);
         }
         let mut check = || -> crate::Result<()> {
-            self.job.stop.check().map_err(Error::from)?;
+            self.job.pulse.check().map_err(Error::from)?;
             if let Some(s) = stop {
                 s.check().map_err(Error::from)?;
             }
@@ -552,34 +553,32 @@ impl zencodec::decode::AnimationFrameDecoder for CoolChicAnimationDecoder {
         if picture.data_type != FrameDataType::Rgb {
             return Err(Error::Unsupported("only RGB frames are supported by zencodec").into());
         }
-        let wide = self.descriptor == PixelDescriptor::RGB16_SRGB;
+        let wide = picture.bitdepth > 8 || self.format == PixelFormat::RGB16_SRGB;
         let bytes = u64::from(picture.width) * u64::from(picture.height) * if wide { 6 } else { 3 };
         self.job.limits.check_output_size(bytes).map_err(limit)?;
-        self.canvas = rgb_bytes(&picture, wide)?;
-        self.yield_pos += 1;
-        let row_bytes = picture.width as usize * if wide { 6 } else { 3 };
-        let slice = PixelSlice::new(
-            &self.canvas,
+        let format = if wide {
+            PixelFormat::RGB16_SRGB
+        } else {
+            PixelFormat::RGB8_SRGB
+        };
+        let canvas = PixelBuf::from_bytes(
+            rgb_bytes(&picture, wide)?,
             picture.width,
             picture.height,
-            row_bytes,
-            self.descriptor,
+            format,
         )
-        .map_err(|e| {
-            CodecError::from_parts(
-                Some("zencoolchic"),
-                ErrorCategory::Internal(zencodec::InternalKind::Bug),
-                alloc::boxed::Box::new(e),
-            )
-            .start_at()
-        })?;
+        .map_err(pixel_buffer_error)?;
+        self.yield_pos += 1;
+        let canvas = self.canvas.insert(canvas);
         Ok(Some(zencodec::decode::AnimationFrame::new(
-            slice, 0, i as u32,
+            canvas.as_view(),
+            0,
+            i as u32,
         )))
     }
     fn render_next_frame_to_sink(
         &mut self,
-        stop: Option<&dyn Stop>,
+        stop: Option<&dyn zencodec::Pulse>,
         sink: &mut dyn DecodeRowSink,
     ) -> Result<Option<OutputInfo>, Self::Error> {
         zencodec::helpers::copy_frame_to_sink(self, stop, sink)
