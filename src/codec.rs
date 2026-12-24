@@ -101,7 +101,7 @@ fn unsupported(op: UnsupportedOperation) -> At<CodecError> {
 }
 
 fn limit(e: zencodec::LimitExceeded) -> At<CodecError> {
-    CodecError::of(e.start_at())
+    CodecError::from_parts(Some("zencoolchic"), e.category(), alloc::boxed::Box::new(e)).start_at()
 }
 
 fn detect(data: &[u8]) -> bool {

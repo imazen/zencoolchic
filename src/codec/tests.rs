@@ -240,6 +240,8 @@ fn decoder_caps_reject_before_pixel_work() {
             .with_limits(l)
             .probe(&bytes)
             .unwrap_err();
+        assert_eq!(e.error().codec(), Some("zencoolchic"));
+        assert!(e.error().detail().unwrap().is::<zencodec::LimitExceeded>());
         assert_eq!(category(e), ResourceError::Limits(kind).into());
     }
     let job = CoolChicDecoderConfig

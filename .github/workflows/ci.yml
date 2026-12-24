@@ -48,6 +48,10 @@ jobs:
       - run: cargo clippy --all-targets --features encoder -- -D warnings
       - run: cargo test --all-targets --features std
       - run: cargo test --lib --features encoder
+        env:
+          # The trainer runs much faster with optimization. The test profile
+          # retains debug assertions and overflow checks.
+          CARGO_PROFILE_TEST_OPT_LEVEL: '2'
       - run: cargo clippy --all-targets --features oracle -- -D warnings
       - run: cargo test --release --features oracle
 
