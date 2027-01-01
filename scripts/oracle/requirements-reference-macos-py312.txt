@@ -3,7 +3,7 @@ constriction==0.4.2
 contourpy==1.4.0
 cycler==0.12.1
 einops==0.8.2
-filelock==4.2.1
+filelock==4.3.0
 fonttools==4.67.0
 fsspec==2026.9.0
 fvcore==0.1.5.post20221221
